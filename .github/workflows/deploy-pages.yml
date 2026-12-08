@@ -33,7 +33,7 @@ jobs:
       - name: Build site
         run: npm run build
         env:
-          VITE_BASE_PATH: /Admo/
+          VITE_BASE_PATH: /Megaboss/
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
