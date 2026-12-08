@@ -36,8 +36,8 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
               initial={{ opacity: 0, y: 12, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.96 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-              className="pointer-events-auto flex items-start gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 shadow-lg"
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="pointer-events-auto flex items-start gap-3 bg-gradient-to-br from-white/96 to-slate-50/92 dark:from-slate-900/96 dark:to-slate-950/92 backdrop-blur-md border border-slate-200/90 dark:border-slate-700/80 rounded-xl p-3.5 shadow-lg"
             >
               {icon}
               <div className="flex-1 min-w-0">

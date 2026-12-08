@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { requireAuth, type AuthRequest } from './src/server/authMiddleware.ts';
+import { requireAdmin, requireAuth, type AuthRequest } from './src/server/authMiddleware.ts';
+import { isAuthorizedAdminEmail } from './src/lib/accessControl.ts';
 import {
   checkComplianceRules,
   evaluateTaskCompliance,
@@ -65,7 +66,8 @@ function encodeBase64Url(input: string): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
   // Lightweight pre-auth website traffic buffer (flushed into Firestore site_metrics/global by signed-in clients)
   const seenVisitorIds = new Set<string>();
@@ -109,7 +111,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/metrics/claim-pending', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/metrics/claim-pending', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const rawVisitorId = req.body?.visitorId;
     const includeCurrentView = Boolean(req.body?.includeCurrentView);
     const isNewBrowserVisitor = Boolean(req.body?.isNewBrowserVisitor);
@@ -149,7 +151,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/metrics/baseline', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/metrics/baseline', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const totalVisitors = Number(req.body?.totalVisitors);
     const totalViews = Number(req.body?.totalViews);
     if (
@@ -184,6 +186,8 @@ async function startServer() {
         uid: req.user?.uid || null,
         email: req.user?.email || null,
         emailVerified: Boolean(req.user?.email_verified),
+        role: isAuthorizedAdminEmail(req.user?.email) ? 'super_admin' : 'subscriber',
+        isAdmin: isAuthorizedAdminEmail(req.user?.email),
       },
       optionalEnvFlags: {
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
@@ -250,7 +254,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/integrations/:category/toggle', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/integrations/:category/toggle', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const rawCategory = String(req.params.category || '').toUpperCase();
     if (!isValidIntegrationCategory(rawCategory)) {
       res.status(400).json({ error: 'Unknown integration category.' });
@@ -265,7 +269,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/integrations/:category/check', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/integrations/:category/check', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const rawCategory = String(req.params.category || '').toUpperCase();
     if (!isValidIntegrationCategory(rawCategory)) {
       res.status(400).json({ error: 'Unknown integration category.' });
@@ -278,13 +282,13 @@ async function startServer() {
     });
   });
 
-  app.post('/api/tokens/generate', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/tokens/generate', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const ttlDays = typeof req.body?.ttlDays === 'number' ? req.body.ttlDays : 90;
     const generated = generateInternalToken(ttlDays);
     res.json(generated);
   });
 
-  app.post('/api/tokens/verify', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/tokens/verify', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const { candidate, expectedHash } = req.body ?? {};
     if (typeof candidate !== 'string' || typeof expectedHash !== 'string') {
       res.status(400).json({ error: 'candidate and expectedHash strings are required.' });
@@ -293,17 +297,39 @@ async function startServer() {
     res.json({ valid: verifyInternalToken(candidate, expectedHash) });
   });
 
-  app.post('/api/accounts/validate-csv', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/accounts/validate-csv', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const csvText = req.body?.csvText;
-    if (typeof csvText !== 'string' || csvText.length > 500000) {
-      res.status(400).json({ error: 'Invalid CSV payload.' });
+    const MAX_CSV_BYTES = 20 * 1024 * 1024;
+    if (typeof csvText !== 'string' || Buffer.byteLength(csvText, 'utf-8') > MAX_CSV_BYTES) {
+      res.status(400).json({ error: 'Invalid CSV payload (must be text under 20 MB).' });
       return;
     }
-    const parsed = parseAccountsCsv(csvText);
+    const fillMissingDefaults =
+      typeof req.body?.fillMissingDefaults === 'boolean' ? req.body.fillMissingDefaults : true;
+    const defaultEnvironment =
+      req.body?.defaultEnvironment === 'demo_sandbox'
+        ? 'demo_sandbox'
+        : req.body?.defaultEnvironment === 'production'
+        ? 'production'
+        : undefined;
+    const emailColumnIndex =
+      typeof req.body?.emailColumnIndex === 'number' &&
+      Number.isInteger(req.body.emailColumnIndex) &&
+      req.body.emailColumnIndex >= 0 &&
+      req.body.emailColumnIndex < 500
+        ? req.body.emailColumnIndex
+        : undefined;
+    const allowGeneratedEmail = Boolean(req.body?.allowGeneratedEmail);
+    const parsed = parseAccountsCsv(csvText, {
+      fillMissingDefaults,
+      ...(defaultEnvironment ? { defaultEnvironment } : {}),
+      ...(emailColumnIndex !== undefined ? { emailColumnIndex } : {}),
+      allowGeneratedEmail,
+    });
     res.json(parsed);
   });
 
-  app.post('/api/automation/evaluate', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/automation/evaluate', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const { taskType, requiresManualApproval, isApproved, retryCount, maxRetries, simulateTechnicalError } =
       req.body ?? {};
     if (typeof taskType !== 'string') {
@@ -328,7 +354,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/verifications/phone/validate', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/verifications/phone/validate', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const phone = typeof req.body?.phone === 'string' ? req.body.phone : '';
     const result = validatePhoneNumber(phone);
     res.json({
@@ -338,7 +364,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/verifications/phone/request-otp', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/verifications/phone/request-otp', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const phoneRaw = typeof req.body?.phone === 'string' ? req.body.phone : '';
     const accountCode = typeof req.body?.accountCode === 'string' ? req.body.accountCode.slice(0, 40) : 'UNKNOWN';
     try {
@@ -353,7 +379,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/verifications/phone/confirm-otp', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/verifications/phone/confirm-otp', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const phoneRaw = typeof req.body?.phone === 'string' ? req.body.phone : '';
     const code = typeof req.body?.code === 'string' ? req.body.code : '';
     try {
@@ -368,7 +394,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/verifications/agesmart/session', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/verifications/agesmart/session', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const accountCode = typeof req.body?.accountCode === 'string' ? req.body.accountCode.slice(0, 40) : '';
     const returnUrl = typeof req.body?.returnUrl === 'string' ? req.body.returnUrl : undefined;
     if (!accountCode) {
@@ -388,7 +414,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/verifications/sync', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/verifications/sync', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const verificationType = req.body?.verificationType;
     const providerRefId = typeof req.body?.providerRefId === 'string' ? req.body.providerRefId : undefined;
     if (!['PHONE', 'AGE_18', 'AGESMART_EU', 'IDENTITY', 'KYC'].includes(verificationType)) {
@@ -408,7 +434,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/verifications/demo/simulate', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/verifications/demo/simulate', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const environment = req.body?.environment;
     const verificationType = req.body?.verificationType;
     const accountCode = typeof req.body?.accountCode === 'string' ? req.body.accountCode.slice(0, 40) : 'DEMO-ACCOUNT';
@@ -468,7 +494,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/ai/ad-assistant', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/ai/ad-assistant', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const { category, city, stateCode, tone, existingTitle, existingDescription } = req.body ?? {};
     const safeCategory = typeof category === 'string' ? category : 'WOMEN SEEK MEN';
     const safeCity = typeof city === 'string' ? city.slice(0, 80) : 'New York City';
@@ -613,10 +639,10 @@ async function startServer() {
     }
   }
 
-  app.get('/api/gmail/messages', requireAuth, handleGmailMessages);
-  app.post('/api/gmail/messages', requireAuth, handleGmailMessages);
+  app.get('/api/gmail/messages', requireAuth, requireAdmin, handleGmailMessages);
+  app.post('/api/gmail/messages', requireAuth, requireAdmin, handleGmailMessages);
 
-  app.post('/api/gmail/send', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/gmail/send', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const bodyToken =
       req.body && typeof req.body === 'object' && typeof req.body.googleAccessToken === 'string'
         ? req.body.googleAccessToken

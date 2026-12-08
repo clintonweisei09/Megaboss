@@ -1,11 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
+import {
+  AUTHORIZED_ADMIN_EMAIL,
+  formatUserRoleLabel,
+  isAuthorizedAdminEmail,
+  normalizeUserRole,
+} from './src/lib/accessControl.ts';
 
 const rulesContent = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf-8');
 const blueprint = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf-8'));
 
-describe('Firestore Security Rules & Blueprint Invariants (Dirty Dozen Verification)', () => {
+describe('Firestore Security Rules & Blueprint Invariants (Single-Admin Lock)', () => {
   it('enforces global default-deny catch-all rule', () => {
     expect(rulesContent).toContain('match /{document=**}');
     expect(rulesContent).toContain('allow read, write: if false;');
@@ -13,6 +19,18 @@ describe('Firestore Security Rules & Blueprint Invariants (Dirty Dozen Verificat
 
   it('requires verified email on all authenticated operations', () => {
     expect(rulesContent).toContain('request.auth.token.email_verified == true');
+  });
+
+  it('authorizes exclusively verified adminmegaproads@gmail.com as admin with no legacy admin email', () => {
+    expect(rulesContent).toContain("request.auth.token.email == 'adminmegaproads@gmail.com'");
+    expect(rulesContent).not.toContain('clintonweisei02@gmail.com');
+    expect(rulesContent).toContain('function isAuthorizedAdmin()');
+    const superAdminBlock = rulesContent.slice(
+      rulesContent.indexOf('function isSuperAdmin()'),
+      rulesContent.indexOf('function isValidId(')
+    );
+    expect(superAdminBlock).not.toContain('get(');
+    expect(superAdminBlock).not.toContain('exists(');
   });
 
   it('covers every collection declared in firebase-blueprint.json', () => {
@@ -44,9 +62,20 @@ describe('Firestore Security Rules & Blueprint Invariants (Dirty Dozen Verificat
     }
   });
 
-  it('keeps audit_logs and automation_logs append-only', () => {
-    expect(rulesContent).toContain('match /audit_logs/{auditId}');
-    expect(rulesContent).toContain('allow update, delete: if false;');
+  it('keeps audit_logs and automation_logs append-only and admin-only on create', () => {
+    const auditBlock = rulesContent.slice(
+      rulesContent.indexOf('match /audit_logs/{auditId}'),
+      rulesContent.indexOf('// Notifications')
+    );
+    expect(auditBlock).toContain('allow create: if isValidId(auditId) && isSuperAdmin()');
+    expect(auditBlock).toContain('allow update, delete: if false;');
+
+    const autoLogBlock = rulesContent.slice(
+      rulesContent.indexOf('match /automation_logs/{logId}'),
+      rulesContent.indexOf('// Integration credentials')
+    );
+    expect(autoLogBlock).toContain('allow create: if isValidId(logId) && isSuperAdmin()');
+    expect(autoLogBlock).toContain('allow update, delete: if false;');
   });
 
   it('validates non-secret advertiser profile tokenBalance and profileTokenPrefix in rules and blueprint', () => {
@@ -57,20 +86,24 @@ describe('Firestore Security Rules & Blueprint Invariants (Dirty Dozen Verificat
     expect(accountProps.profileTokenPrefix).toBeDefined();
   });
 
-  it('grants super_admin unrestricted read/write access across all operational collections, users, and admins', () => {
-    expect(rulesContent).toContain('function isSuperAdmin()');
-    expect(rulesContent).toContain('allow list: if isSuperAdmin();');
-    expect(rulesContent).toContain('allow create, update, delete: if isValidId(adminId) && isSuperAdmin();');
-    expect(rulesContent).toContain('allow delete: if isValidId(userId) && isSuperAdmin();');
-    expect(rulesContent).toContain('(incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin())');
-    expect(rulesContent).toContain('isOwner(existing().ownerId) || isSuperAdmin() || isAdmin()');
-    expect(rulesContent).toContain('allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);');
+  it('restricts all user signup role assignment to read-only subscriber and blocks promotion of other users', () => {
+    expect(blueprint.entities.UserProfile.properties.role.enum).toContain('subscriber');
+    expect(rulesContent).toContain("data.role in ['super_admin', 'subscriber', 'admin', 'reviewer']");
+    const usersBlock = rulesContent.slice(
+      rulesContent.indexOf('match /users/{userId}'),
+      rulesContent.indexOf('match /private/{docId}')
+    );
+    expect(usersBlock).toContain("incoming().role == 'subscriber' && incoming().status == 'ACTIVE'");
+    expect(usersBlock).toContain('allow update: if isValidId(userId) && isSuperAdmin()');
+    expect(usersBlock).toContain('allow delete: if isValidId(userId) && isSuperAdmin();');
   });
 
-  it('isolates persisted Gmail OAuth tokens in owner-private subcollection without list or cross-user read', () => {
+  it('isolates persisted Gmail OAuth tokens to adminmegaproads@gmail.com owner-private subcollection', () => {
     expect(rulesContent).toContain('function isValidUserPrivateOAuth(data, userId)');
     expect(rulesContent).toContain('match /private/{docId}');
-    expect(rulesContent).toContain("allow get: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId);");
+    expect(rulesContent).toContain(
+      "allow get: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) && isSuperAdmin();"
+    );
     expect(rulesContent).toContain('allow list: if false;');
     expect(blueprint.entities.UserPrivateOAuth).toBeDefined();
     expect(blueprint.firestore['/users/{userId}/private/{docId}']).toBeDefined();
@@ -89,25 +122,59 @@ describe('Firestore Security Rules & Blueprint Invariants (Dirty Dozen Verificat
     expect(accountProps.profilePhotoUrl).toEqual({ type: 'string', maxLength: 200000 });
   });
 
-  it('protects site_metrics/global with bounded non-decreasing counters and no list scraping', () => {
+  it('locks site_metrics/global writes to adminmegaproads@gmail.com with no list scraping', () => {
+    const metricsBlock = rulesContent.slice(rulesContent.indexOf('match /site_metrics/{metricId}'));
     expect(rulesContent).toContain('function isValidSiteMetrics(data)');
-    expect(rulesContent).toContain('match /site_metrics/{metricId}');
-    expect(rulesContent).toContain("metricId == 'global'");
-    expect(rulesContent).toContain('incoming().totalVisitors >= existing().totalVisitors');
-    expect(rulesContent).toContain('incoming().totalViews >= existing().totalViews');
+    expect(metricsBlock).toContain("allow get: if isValidId(metricId) && metricId == 'global' && isVerifiedUser();");
+    expect(metricsBlock).toContain('allow list: if false;');
+    expect(metricsBlock).toContain("allow create: if isValidId(metricId) && metricId == 'global' && isSuperAdmin()");
+    expect(metricsBlock).toContain("allow update: if isValidId(metricId) && metricId == 'global' && isSuperAdmin()");
+    expect(metricsBlock).toContain('allow delete: if isValidId(metricId) && isSuperAdmin();');
     expect(blueprint.entities.SiteMetrics).toBeDefined();
     expect(blueprint.firestore['/site_metrics/{metricId}']).toBeDefined();
   });
 
-  it('keeps added advertiser_accounts saved permanently unless edited or removed by Admin or Owner', () => {
-    const accountBlock = rulesContent.slice(
-      rulesContent.indexOf('match /advertiser_accounts/{accountId}'),
-      rulesContent.indexOf('// Email connections')
-    );
-    expect(accountBlock).toContain('allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);');
-    expect(accountBlock).toContain('(isSuperAdmin() || isAdmin()) &&');
-    expect(accountBlock).toContain('allow delete: if isValidId(accountId) && (isSuperAdmin() || isAdmin());');
-    expect(accountBlock).not.toContain('allow delete: if isValidId(accountId) && (isOwner(existing().ownerId)');
-    expect(rulesContent).toContain(".data.role == 'admin'");
+  it('restricts create, update, and delete on all operational collections exclusively to adminmegaproads@gmail.com', () => {
+    const operationalCollections = [
+      'advertiser_accounts',
+      'email_connections',
+      'advertisements',
+      'advertisement_templates',
+      'advertisement_locations',
+      'automation_tasks',
+      'integration_credentials',
+      'approval_requests',
+      'notifications',
+      'verification_records',
+    ];
+
+    for (const col of operationalCollections) {
+      const start = rulesContent.indexOf(`match /${col}/`);
+      const nextMatch = rulesContent.indexOf('\n    match /', start + 1);
+      const block = nextMatch === -1 ? rulesContent.slice(start) : rulesContent.slice(start, nextMatch);
+      expect(block).toContain('&& isSuperAdmin() &&');
+      expect(block).toMatch(/allow create: if isValidId\([a-zA-Z]+\) && isSuperAdmin\(\)/);
+      expect(block).toMatch(/allow update: if isValidId\([a-zA-Z]+\) && isSuperAdmin\(\)/);
+      expect(block).toMatch(/allow delete: if isValidId\([a-zA-Z]+\) && isSuperAdmin\(\);/);
+      expect(block).toContain('incoming().ownerId == existing().ownerId');
+      expect(block).toContain('incoming().createdAt == existing().createdAt');
+    }
+  });
+
+  it('enforces single-admin check and Subscriber role labels in accessControl helper', () => {
+    expect(AUTHORIZED_ADMIN_EMAIL).toBe('adminmegaproads@gmail.com');
+    expect(isAuthorizedAdminEmail('adminmegaproads@gmail.com')).toBe(true);
+    expect(isAuthorizedAdminEmail('  AdminMegaProAds@Gmail.com ')).toBe(true);
+    expect(isAuthorizedAdminEmail('shillahkerubo83@gmail.com')).toBe(false);
+    expect(isAuthorizedAdminEmail('clintonweisei02@gmail.com')).toBe(false);
+    expect(isAuthorizedAdminEmail(null)).toBe(false);
+
+    expect(normalizeUserRole('adminmegaproads@gmail.com')).toBe('super_admin');
+    expect(normalizeUserRole('other@gmail.com')).toBe('subscriber');
+
+    expect(formatUserRoleLabel('super_admin', 'adminmegaproads@gmail.com')).toBe('Super Admin');
+    expect(formatUserRoleLabel('reviewer', 'other@gmail.com')).toBe('Subscriber');
+    expect(formatUserRoleLabel('admin', 'other@gmail.com')).toBe('Subscriber');
+    expect(formatUserRoleLabel('subscriber', 'other@gmail.com')).toBe('Subscriber');
   });
 });

@@ -7,7 +7,7 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 
 export const MAX_PROFILE_PHOTO_URL_LENGTH = 200000;
-const MAX_INPUT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB raw PC image limit
+export const MAX_INPUT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB raw device image limit
 
 export function isSafeProfilePhotoUrl(url?: string | null): boolean {
   if (!url || typeof url !== 'string') return false;
@@ -68,7 +68,7 @@ export async function processProfilePhotoFile(file: File): Promise<string> {
     throw new Error('Please choose a valid image file (JPG, PNG, WebP, or GIF).');
   }
   if (file.size > MAX_INPUT_FILE_BYTES) {
-    throw new Error('Selected image must be smaller than 15 MB.');
+    throw new Error('Selected image must be smaller than 20 MB.');
   }
 
   const objectUrl = URL.createObjectURL(file);
@@ -76,14 +76,14 @@ export async function processProfilePhotoFile(file: File): Promise<string> {
     const img = await loadImageElement(objectUrl);
 
     const attempts: Array<{ maxDim: number; quality: number }> = [
-      { maxDim: 320, quality: 0.82 },
-      { maxDim: 280, quality: 0.68 },
-      { maxDim: 220, quality: 0.56 },
+      { maxDim: 256, quality: 0.78 },
+      { maxDim: 220, quality: 0.66 },
+      { maxDim: 180, quality: 0.56 },
     ];
 
     for (const { maxDim, quality } of attempts) {
       const dataUrl = renderResizedJpeg(img, maxDim, quality);
-      if (dataUrl.length <= 185000 && isSafeProfilePhotoUrl(dataUrl)) {
+      if (dataUrl.length <= 120000 && isSafeProfilePhotoUrl(dataUrl)) {
         return dataUrl;
       }
     }

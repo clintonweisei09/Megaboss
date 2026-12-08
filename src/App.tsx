@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { MotionConfig, AnimatePresence, motion } from 'motion/react';
-import { AlertTriangle, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, ExternalLink, Lock, X } from 'lucide-react';
+import firebaseConfig from '../firebase-applet-config.json';
+import firestoreRulesSource from '../firestore.rules?raw';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { AuthGateScreen } from './components/GoogleSignInButton.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -43,6 +45,7 @@ import {
   deleteAdvertiserAccount,
   ensureUserProfile,
   markNotificationRead,
+  replaceDemoSandboxWithProductionAccounts,
   resolveApprovalRequest,
   saveIntegrationCredential,
   submitApprovalRequest,
@@ -59,6 +62,13 @@ import {
 } from './lib/firestoreService.ts';
 import { filterByEnvironment } from './lib/csvUtils.ts';
 import { apiFetch, isApiBackendConfigured } from './lib/apiClient.ts';
+import {
+  ADMIN_ONLY_ERROR_MESSAGE,
+  AUTHORIZED_ADMIN_EMAIL,
+  formatUserRoleLabel,
+  isAuthorizedAdminEmail,
+  isFirestorePermissionError,
+} from './lib/accessControl.ts';
 import type {
   Advertisement,
   AdvertisementLocation,
@@ -98,6 +108,9 @@ function MegaManagerShell() {
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [rulesSyncRequired, setRulesSyncRequired] = useState(false);
+  const [rulesBannerDismissed, setRulesBannerDismissed] = useState(false);
+  const [rulesCopied, setRulesCopied] = useState(false);
   const listenerErrorsRef = useRef<Set<string>>(new Set());
   const [integrationsStatus, setIntegrationsStatus] = useState<{
     geminiConfigured: boolean;
@@ -165,7 +178,10 @@ function MegaManagerShell() {
       if (nextUser && nextUser.email) {
         try {
           await testConnection();
-          await ensureUserProfile(nextUser.uid, nextUser.email, nextUser.displayName || '');
+          const profileRes = await ensureUserProfile(nextUser.uid, nextUser.email, nextUser.displayName || '');
+          if (profileRes.rulesPublishRequired) {
+            setRulesSyncRequired(true);
+          }
           if (isApiBackendConfigured()) {
             const status = await apiFetch<{
               geminiConfigured: boolean;
@@ -194,12 +210,21 @@ function MegaManagerShell() {
   }, [pushToast]);
 
   const userEmail = user?.email || '';
-  const isBootstrappedAdmin = userEmail.toLowerCase() === 'clintonweisei02@gmail.com';
+  const isAuthorizedAdmin = Boolean(user?.emailVerified && isAuthorizedAdminEmail(userEmail));
+  const isBootstrappedAdmin = isAuthorizedAdmin;
 
   // Firestore Real-time Subscriptions
   useEffect(() => {
     if (!user) return;
     const ownerId = user.uid;
+
+    listenerErrorsRef.current.clear();
+    setRulesSyncRequired(false);
+    setRulesBannerDismissed(false);
+
+    const handleAdminRulesSyncNeeded = () => {
+      setRulesSyncRequired(true);
+    };
 
     const handleCollectionError = (colName: string) => (err: Error) => {
       if (listenerErrorsRef.current.has(colName)) return;
@@ -215,90 +240,109 @@ function MegaManagerShell() {
     };
 
     const unsubs = [
-      subscribeCollection<UserProfile>('users', ownerId, isBootstrappedAdmin, setUsers, handleCollectionError('users')),
+      subscribeCollection<UserProfile>(
+        'users',
+        ownerId,
+        isBootstrappedAdmin,
+        setUsers,
+        handleCollectionError('users'),
+        handleAdminRulesSyncNeeded
+      ),
       subscribeCollection<AdvertiserAccount>(
         'advertiser_accounts',
         ownerId,
         isBootstrappedAdmin,
         setAccounts,
-        handleCollectionError('advertiser_accounts')
+        handleCollectionError('advertiser_accounts'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<EmailConnection>(
         'email_connections',
         ownerId,
         isBootstrappedAdmin,
         setEmailConnections,
-        handleCollectionError('email_connections')
+        handleCollectionError('email_connections'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<Advertisement>(
         'advertisements',
         ownerId,
         isBootstrappedAdmin,
         setAdvertisements,
-        handleCollectionError('advertisements')
+        handleCollectionError('advertisements'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<AdvertisementTemplate>(
         'advertisement_templates',
         ownerId,
         isBootstrappedAdmin,
         setTemplates,
-        handleCollectionError('advertisement_templates')
+        handleCollectionError('advertisement_templates'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<AdvertisementLocation>(
         'advertisement_locations',
         ownerId,
         isBootstrappedAdmin,
         setLocations,
-        handleCollectionError('advertisement_locations')
+        handleCollectionError('advertisement_locations'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<AutomationTask>(
         'automation_tasks',
         ownerId,
         isBootstrappedAdmin,
         setAutomationTasks,
-        handleCollectionError('automation_tasks')
+        handleCollectionError('automation_tasks'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<AutomationLog>(
         'automation_logs',
         ownerId,
         isBootstrappedAdmin,
         setAutomationLogs,
-        handleCollectionError('automation_logs')
+        handleCollectionError('automation_logs'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<IntegrationCredential>(
         'integration_credentials',
         ownerId,
         isBootstrappedAdmin,
         setCredentials,
-        handleCollectionError('integration_credentials')
+        handleCollectionError('integration_credentials'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<ApprovalRequest>(
         'approval_requests',
         ownerId,
         isBootstrappedAdmin,
         setApprovalRequests,
-        handleCollectionError('approval_requests')
+        handleCollectionError('approval_requests'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<AuditLog>(
         'audit_logs',
         ownerId,
         isBootstrappedAdmin,
         setAuditLogs,
-        handleCollectionError('audit_logs')
+        handleCollectionError('audit_logs'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<NotificationItem>(
         'notifications',
         ownerId,
         isBootstrappedAdmin,
         setNotifications,
-        handleCollectionError('notifications')
+        handleCollectionError('notifications'),
+        handleAdminRulesSyncNeeded
       ),
       subscribeCollection<VerificationRecord>(
         'verification_records',
         ownerId,
         isBootstrappedAdmin,
         setVerifications,
-        handleCollectionError('verification_records')
+        handleCollectionError('verification_records'),
+        handleAdminRulesSyncNeeded
       ),
     ];
 
@@ -307,16 +351,58 @@ function MegaManagerShell() {
     };
   }, [user, isBootstrappedAdmin, pushToast]);
 
+  const handleCopyFirestoreRules = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(firestoreRulesSource);
+      setRulesCopied(true);
+      pushToast(
+        'Firestore Rules Copied',
+        'Paste them into Firebase Console > Firestore > Rules and click Publish, then refresh.',
+        'success'
+      );
+      setTimeout(() => setRulesCopied(false), 3000);
+    } catch {
+      pushToast(
+        'Copy Unavailable',
+        'Open firestore.rules in the project files to copy and publish in Firebase Console.',
+        'warning'
+      );
+    }
+  }, [pushToast]);
+
   const currentUserProfile = useMemo(
     () => users.find((u) => u.uid === user?.uid) || null,
     [users, user]
   );
 
-  const effectiveRole = isBootstrappedAdmin
-    ? 'super_admin'
-    : currentUserProfile?.role || 'reviewer';
+  const effectiveRole = isAuthorizedAdmin ? 'super_admin' : 'subscriber';
+  const roleDisplayLabel = formatUserRoleLabel(effectiveRole, userEmail);
+  const canEdit = isAuthorizedAdmin;
+  const canApprove = isAuthorizedAdmin;
 
-  const canApprove = effectiveRole === 'super_admin' || effectiveRole === 'admin';
+  const ensureAdminOrWarn = useCallback((): boolean => {
+    if (isAuthorizedAdmin) return true;
+    pushToast('Read-Only Subscriber', ADMIN_ONLY_ERROR_MESSAGE, 'warning');
+    return false;
+  }, [isAuthorizedAdmin, pushToast]);
+
+  const runAdminMutation = useCallback(
+    async <T,>(fn: () => Promise<T>): Promise<T> => {
+      if (!ensureAdminOrWarn()) {
+        throw new Error(ADMIN_ONLY_ERROR_MESSAGE);
+      }
+      try {
+        return await fn();
+      } catch (err) {
+        if (isFirestorePermissionError(err)) {
+          setRulesSyncRequired(true);
+          setRulesBannerDismissed(false);
+        }
+        throw err;
+      }
+    },
+    [ensureAdminOrWarn]
+  );
 
   // Environment-scoped collections
   const scopedAccounts = useMemo(() => filterByEnvironment(accounts, envFilter), [accounts, envFilter]);
@@ -364,6 +450,9 @@ function MegaManagerShell() {
   };
 
   const handleReconnectGmail = async (): Promise<string | null> => {
+    if (!ensureAdminOrWarn()) {
+      throw new Error(ADMIN_ONLY_ERROR_MESSAGE);
+    }
     try {
       const { accessToken, email } = await reconnectGmailOAuth();
       setGoogleAccessToken(accessToken);
@@ -392,8 +481,20 @@ function MegaManagerShell() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
-        <p className="text-sm text-slate-500 dark:text-slate-400">Initializing MegaManager workspace...</p>
+      <div className="min-h-screen bg-workspace-canvas flex items-center justify-center p-6">
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          className="flex flex-col items-center gap-3 text-center"
+        >
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 shadow-sm flex items-center justify-center">
+            <span className="w-4 h-4 rounded-full border-2 border-white/35 border-t-white animate-spin" />
+          </div>
+          <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+            Loading MegaManager workspace...
+          </p>
+        </motion.div>
       </div>
     );
   }
@@ -411,7 +512,7 @@ function MegaManagerShell() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-workspace-canvas text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-200">
       {mapsQuotaExceeded && (
         <div className="bg-amber-50 dark:bg-amber-950/70 border-b border-amber-300 dark:border-amber-800 px-4 py-2.5 flex items-center justify-between gap-4 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-center gap-2">
@@ -456,7 +557,7 @@ function MegaManagerShell() {
           <TopBar
             activeSection={activeSection}
             userEmail={userEmail}
-            userRole={effectiveRole}
+            userRole={roleDisplayLabel}
             theme={theme}
             onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
             siteMetrics={{ totalVisitors: 0, totalViews: 0 }}
@@ -464,14 +565,83 @@ function MegaManagerShell() {
             onSignOut={() => void signOutUser()}
           />
 
+          <AnimatePresence initial={false}>
+            {!canEdit && (
+              <motion.div
+                key="subscriber-banner"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="bg-gradient-to-r from-slate-100/95 via-slate-100/80 to-blue-50/50 dark:from-slate-900/95 dark:via-slate-900/85 dark:to-blue-950/30 border-b border-slate-200 dark:border-slate-800 px-4 lg:px-6 py-2 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300"
+              >
+                <Lock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                <span>
+                  <strong className="font-semibold text-slate-900 dark:text-slate-100">Subscriber (View Only)</strong>
+                  {' — '}Only <span className="font-mono">{AUTHORIZED_ADMIN_EMAIL}</span> can upload, edit, delete, or
+                  make changes.
+                </span>
+              </motion.div>
+            )}
+
+            {canEdit && rulesSyncRequired && !rulesBannerDismissed && (
+              <motion.div
+                key="rules-sync-banner"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="bg-gradient-to-r from-amber-50 via-amber-50/90 to-orange-50/60 dark:from-amber-950/50 dark:via-amber-950/35 dark:to-slate-900/70 border-b border-amber-200 dark:border-amber-800/60 px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>
+                    <strong className="font-semibold">Publish updated Firestore rules:</strong> Firebase project{' '}
+                    <span className="font-mono">{firebaseConfig.projectId}</span> still runs older security rules.
+                    Copy and publish <span className="font-mono">firestore.rules</span> once to enable workspace-wide
+                    admin reads and profile edits (including phone numbers &amp; profile photos) for{' '}
+                    <span className="font-mono">{AUTHORIZED_ADMIN_EMAIL}</span>.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyFirestoreRules()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-700 hover:to-orange-700 text-white font-medium transition-all duration-150 cursor-pointer shadow-2xs"
+                  >
+                    {rulesCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {rulesCopied ? 'Copied' : 'Copy Rules'}
+                  </button>
+                  <a
+                    href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/rules`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-400/70 dark:border-amber-700 bg-white/85 dark:bg-amber-900/40 hover:bg-white dark:hover:bg-amber-900/70 font-medium transition-colors"
+                  >
+                    Open Firebase Rules
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setRulesBannerDismissed(true)}
+                    aria-label="Dismiss rules notice"
+                    className="p-1 rounded hover:bg-amber-200/60 dark:hover:bg-amber-800/60 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <main className="flex-1 p-4 lg:p-6 overflow-y-auto max-w-[1440px] w-full mx-auto">
             <AnimatePresence mode="wait">
               <motion.div
                 key={activeSection}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                initial={{ opacity: 0, y: 10, scale: 0.996 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.998 }}
+                transition={{ duration: 0.21, ease: [0.16, 1, 0.3, 1] }}
               >
                 {activeSection === 'accounts' && (
                   <AccountsView
@@ -480,21 +650,39 @@ function MegaManagerShell() {
                     locations={scopedLocations}
                     auditLogs={auditLogs}
                     verifications={scopedVerifications}
-                    onCreateAccount={(payload) => createAdvertiserAccount(user.uid, userEmail, payload)}
-                    onUpdateAccount={async (id, updates) => {
-                      await updateAdvertiserAccount(id, user.uid, userEmail, updates);
-                    }}
-                    onDeleteAccount={async (id, accountCode) => {
-                      await deleteAdvertiserAccount(id, user.uid, userEmail, accountCode);
-                    }}
-                    onAutoPostAd={(payload) => createAdvertisement(user.uid, userEmail, payload)}
-                    onSaveProfileTokenCredential={async (payload) => {
-                      await saveIntegrationCredential(user.uid, userEmail, payload);
-                    }}
-                    onEditAd={(ad) => {
-                      setPendingEditAdId(ad.id);
-                      setActiveSection('advertisements');
-                    }}
+                    canEdit={canEdit}
+                    onCreateAccount={(payload) =>
+                      runAdminMutation(() => createAdvertiserAccount(user.uid, userEmail, payload))
+                    }
+                    onUpdateAccount={(id, updates) =>
+                      runAdminMutation(() => updateAdvertiserAccount(id, user.uid, userEmail, updates))
+                    }
+                    onDeleteAccount={(id, accountCode) =>
+                      runAdminMutation(() => deleteAdvertiserAccount(id, user.uid, userEmail, accountCode))
+                    }
+                    onReplaceDemoWithProduction={(onProgress) =>
+                      runAdminMutation(() =>
+                        replaceDemoSandboxWithProductionAccounts(user.uid, userEmail, accounts, onProgress)
+                      )
+                    }
+                    onAutoPostAd={(payload) =>
+                      runAdminMutation(() => createAdvertisement(user.uid, userEmail, payload))
+                    }
+                    onSaveProfileTokenCredential={(payload) =>
+                      runAdminMutation(async () => {
+                        await saveIntegrationCredential(user.uid, userEmail, payload);
+                      })
+                    }
+                    onEditAd={
+                      canEdit
+                        ? (ad) => {
+                            setPendingEditAdId(ad.id);
+                            setActiveSection('advertisements');
+                          }
+                        : undefined
+                    }
+                    onCopyFirestoreRules={handleCopyFirestoreRules}
+                    firebaseRulesUrl={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/rules`}
                     onNotify={pushToast}
                   />
                 )}
@@ -505,16 +693,20 @@ function MegaManagerShell() {
                     accounts={scopedAccounts}
                     userEmail={userEmail}
                     canApprove={canApprove}
-                    onCreateVerification={(payload) => createVerificationRecord(user.uid, userEmail, payload)}
-                    onUpdateVerification={(id, updates, actionLabel) =>
-                      updateVerificationRecord(id, user.uid, userEmail, updates, actionLabel)
+                    onCreateVerification={(payload) =>
+                      runAdminMutation(() => createVerificationRecord(user.uid, userEmail, payload))
                     }
-                    onNotifyAdmins={async (title, message, severity) => {
-                      await addNotification(user.uid, title, message, severity);
-                    }}
-                    onScheduleReminderTask={async (payload) => {
-                      await createAutomationTask(user.uid, payload);
-                    }}
+                    onUpdateVerification={(id, updates, actionLabel) =>
+                      runAdminMutation(() => updateVerificationRecord(id, user.uid, userEmail, updates, actionLabel))
+                    }
+                    onNotifyAdmins={(title, message, severity) =>
+                      runAdminMutation(() => addNotification(user.uid, title, message, severity))
+                    }
+                    onScheduleReminderTask={(payload) =>
+                      runAdminMutation(async () => {
+                        await createAutomationTask(user.uid, payload);
+                      })
+                    }
                     onNavigate={setActiveSection}
                     onNotify={pushToast}
                   />
@@ -524,17 +716,19 @@ function MegaManagerShell() {
                   <IntegrationsView
                     canManage={canApprove}
                     onNavigate={setActiveSection}
-                    onLogAdminAudit={async (action, summary) => {
-                      await recordAuditLog(
-                        user.uid,
-                        user.uid,
-                        userEmail,
-                        action,
-                        'integrations',
-                        'external_providers',
-                        summary
-                      );
-                    }}
+                    onLogAdminAudit={(action, summary) =>
+                      runAdminMutation(() =>
+                        recordAuditLog(
+                          user.uid,
+                          user.uid,
+                          userEmail,
+                          action,
+                          'integrations',
+                          'external_providers',
+                          summary
+                        )
+                      )
+                    }
                     onNotify={pushToast}
                   />
                 )}
@@ -546,18 +740,22 @@ function MegaManagerShell() {
                     userEmail={userEmail}
                     onReconnectGoogle={handleReconnectGmail}
                     onClearGoogleToken={handleClearGoogleToken}
-                    onCreateConnection={async (email) => {
-                      const liveToken = getCachedGoogleAccessToken();
-                      await createEmailConnection(user.uid, userEmail, {
-                        email,
-                        provider: 'google_gmail_oauth',
-                        connectionHealth: liveToken ? 'HEALTHY' : 'NEEDS_REAUTH',
-                        verificationStatus: liveToken ? 'CONFIRMED' : 'PENDING',
-                        confirmationMessageCount: 0,
-                        environment: envFilter === 'demo_sandbox' ? 'demo_sandbox' : 'production',
-                      });
-                    }}
-                    onUpdateConnection={updateEmailConnection}
+                    onCreateConnection={(email) =>
+                      runAdminMutation(async () => {
+                        const liveToken = getCachedGoogleAccessToken();
+                        await createEmailConnection(user.uid, userEmail, {
+                          email,
+                          provider: 'google_gmail_oauth',
+                          connectionHealth: liveToken ? 'HEALTHY' : 'NEEDS_REAUTH',
+                          verificationStatus: liveToken ? 'CONFIRMED' : 'PENDING',
+                          confirmationMessageCount: 0,
+                          environment: envFilter === 'demo_sandbox' ? 'demo_sandbox' : 'production',
+                        });
+                      })
+                    }
+                    onUpdateConnection={(id, updates) =>
+                      runAdminMutation(() => updateEmailConnection(id, updates))
+                    }
                     onNotify={pushToast}
                   />
                 )}
@@ -573,21 +771,31 @@ function MegaManagerShell() {
                     canApprove={canApprove}
                     initialEditAdId={pendingEditAdId}
                     onConsumeInitialEditAd={() => setPendingEditAdId(null)}
-                    onCreateAd={(payload) => createAdvertisement(user.uid, userEmail, payload)}
-                    onUpdateAd={(id, updates) => updateAdvertisement(id, user.uid, userEmail, updates)}
-                    onDeleteAd={(id) => deleteAdvertisement(id, user.uid, userEmail)}
-                    onCreateTemplate={async (payload) => {
-                      await createTemplate(user.uid, payload);
-                    }}
-                    onSubmitApproval={async (payload) => {
-                      await submitApprovalRequest(user.uid, userEmail, payload);
-                      await addNotification(
-                        user.uid,
-                        'Approval Checkpoint Created',
-                        `${payload.targetTitle} (${payload.accountCode}) awaits administrator approval.`,
-                        'info'
-                      );
-                    }}
+                    onCreateAd={(payload) =>
+                      runAdminMutation(() => createAdvertisement(user.uid, userEmail, payload))
+                    }
+                    onUpdateAd={(id, updates) =>
+                      runAdminMutation(() => updateAdvertisement(id, user.uid, userEmail, updates))
+                    }
+                    onDeleteAd={(id) =>
+                      runAdminMutation(() => deleteAdvertisement(id, user.uid, userEmail))
+                    }
+                    onCreateTemplate={(payload) =>
+                      runAdminMutation(async () => {
+                        await createTemplate(user.uid, payload);
+                      })
+                    }
+                    onSubmitApproval={(payload) =>
+                      runAdminMutation(async () => {
+                        await submitApprovalRequest(user.uid, userEmail, payload);
+                        await addNotification(
+                          user.uid,
+                          'Approval Checkpoint Created',
+                          `${payload.targetTitle} (${payload.accountCode}) awaits administrator approval.`,
+                          'info'
+                        );
+                      })
+                    }
                     onNavigateToVerifications={() => setActiveSection('verifications')}
                     onNotify={pushToast}
                   />
@@ -602,14 +810,16 @@ function MegaManagerShell() {
                     verifications={scopedVerifications}
                     userEmail={userEmail}
                     canApprove={canApprove}
-                    onResolveApproval={async (request, decision, notes, evidence) => {
-                      await resolveApprovalRequest(request.id, user.uid, userEmail, decision, notes, evidence);
-                      if (request.requestType === 'PUBLISH_AD' && request.targetId) {
-                        await updateAdvertisement(request.targetId, user.uid, userEmail, {
-                          status: decision === 'APPROVED' ? 'MANUAL_PUBLISH_REQUIRED' : 'REJECTED',
-                        });
-                      }
-                    }}
+                    onResolveApproval={(request, decision, notes, evidence) =>
+                      runAdminMutation(async () => {
+                        await resolveApprovalRequest(request.id, user.uid, userEmail, decision, notes, evidence);
+                        if (request.requestType === 'PUBLISH_AD' && request.targetId) {
+                          await updateAdvertisement(request.targetId, user.uid, userEmail, {
+                            status: decision === 'APPROVED' ? 'MANUAL_PUBLISH_REQUIRED' : 'REJECTED',
+                          });
+                        }
+                      })
+                    }
                     onNotify={pushToast}
                   />
                 )}
@@ -619,10 +829,12 @@ function MegaManagerShell() {
                     mapsApiKey={effectiveMapsKey}
                     locations={scopedLocations}
                     advertisements={scopedAds}
-                    onAssignLocation={async (payload) => {
-                      await createAdLocation(user.uid, userEmail, payload);
-                    }}
-                    onDeleteLocation={deleteAdLocation}
+                    onAssignLocation={(payload) =>
+                      runAdminMutation(async () => {
+                        await createAdLocation(user.uid, userEmail, payload);
+                      })
+                    }
+                    onDeleteLocation={(id) => runAdminMutation(() => deleteAdLocation(id))}
                     onNotify={pushToast}
                   />
                 )}
@@ -631,13 +843,13 @@ function MegaManagerShell() {
                   <AutomationView
                     tasks={scopedTasks}
                     logs={scopedLogs}
-                    onCreateTask={async (payload) => {
-                      await createAutomationTask(user.uid, payload);
-                    }}
-                    onUpdateTask={updateAutomationTask}
-                    onAppendLog={async (payload) => {
-                      await appendAutomationLog(user.uid, payload);
-                    }}
+                    onCreateTask={(payload) =>
+                      runAdminMutation(async () => {
+                        await createAutomationTask(user.uid, payload);
+                      })
+                    }
+                    onUpdateTask={(id, updates) => runAdminMutation(() => updateAutomationTask(id, updates))}
+                    onAppendLog={(payload) => runAdminMutation(() => appendAutomationLog(user.uid, payload))}
                     onNotify={pushToast}
                   />
                 )}
@@ -646,12 +858,14 @@ function MegaManagerShell() {
                   <TokenManagementView
                     credentials={credentials}
                     integrationsStatus={integrationsStatus}
-                    onCreateTokenRecord={async (payload) => {
-                      await saveIntegrationCredential(user.uid, userEmail, payload);
-                    }}
-                    onUpdateTokenRecord={async (id, updates, actionLabel) => {
-                      await updateIntegrationCredential(id, user.uid, userEmail, updates, actionLabel);
-                    }}
+                    onCreateTokenRecord={(payload) =>
+                      runAdminMutation(async () => {
+                        await saveIntegrationCredential(user.uid, userEmail, payload);
+                      })
+                    }
+                    onUpdateTokenRecord={(id, updates, actionLabel) =>
+                      runAdminMutation(() => updateIntegrationCredential(id, user.uid, userEmail, updates, actionLabel))
+                    }
                     onNotify={pushToast}
                   />
                 )}
@@ -660,7 +874,7 @@ function MegaManagerShell() {
                   <ActivityLogsView
                     auditLogs={auditLogs}
                     notifications={notifications}
-                    onMarkNotificationRead={markNotificationRead}
+                    onMarkNotificationRead={(id) => runAdminMutation(() => markNotificationRead(id))}
                   />
                 )}
 
@@ -679,12 +893,13 @@ function MegaManagerShell() {
                 {activeSection === 'settings' && (
                   <SettingsView
                     currentUserProfile={currentUserProfile}
+                    userEmail={userEmail}
                     users={users}
-                    isSuperAdmin={effectiveRole === 'super_admin'}
+                    isSuperAdmin={isAuthorizedAdmin}
                     theme={theme}
                     onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
                     onUpdateUserRole={(targetUid, role, status) =>
-                      updateUserRole(targetUid, user.uid, userEmail, role, status)
+                      runAdminMutation(() => updateUserRole(targetUid, user.uid, userEmail, role, status))
                     }
                     onNotify={pushToast}
                   />

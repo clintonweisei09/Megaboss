@@ -244,7 +244,7 @@ export function CampaignsView({
           </div>
           {!canApprove && (
             <span className="text-xs text-amber-700 dark:text-amber-400">
-              Reviewer role: Read-only approval visibility (Admin role required to resolve)
+              Subscriber role: Read-only visibility (only adminmegaproads@gmail.com can resolve approvals)
             </span>
           )}
         </div>

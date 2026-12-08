@@ -59,9 +59,9 @@ export function Sidebar({
     : NAV_ITEMS.filter((item) => item.id !== 'integrations');
 
   const renderNavContent = (isMobile: boolean) => (
-    <div className="flex flex-col h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 w-64 shrink-0">
-      <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <span className="font-display text-lg font-bold tracking-tight text-red-600 dark:text-red-400 whitespace-nowrap">
+    <div className="flex flex-col h-full bg-sidebar-surface border-r border-slate-200/90 dark:border-slate-800/90 w-64 shrink-0">
+      <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800/80 shrink-0 bg-gradient-to-r from-white/70 via-white/40 to-transparent dark:from-slate-900/80 dark:via-slate-900/40 dark:to-transparent">
+        <span className="font-display text-lg font-bold tracking-tight bg-gradient-to-r from-red-600 to-rose-600 dark:from-red-400 dark:to-rose-400 bg-clip-text text-transparent whitespace-nowrap">
           MegaManager
         </span>
         <button
@@ -95,22 +95,26 @@ export function Sidebar({
                 onSelect(item.id);
                 onCloseMobile();
               }}
-              className={`relative w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`group relative w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
                 isActive
-                  ? 'text-blue-700 dark:text-blue-300'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                  ? 'text-blue-700 dark:text-blue-200'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               {isActive && (
                 <motion.span
                   layoutId={isMobile ? 'mobileActiveNav' : 'desktopActiveNav'}
-                  transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                  className="absolute inset-0 rounded-lg bg-blue-50 dark:bg-blue-950/50"
+                  transition={{ type: 'spring', stiffness: 460, damping: 36, mass: 0.7 }}
+                  className="absolute inset-0 rounded-lg bg-gradient-to-r from-blue-50 via-blue-50/90 to-sky-50/80 dark:from-blue-950/75 dark:via-blue-900/45 dark:to-indigo-950/40 border border-blue-200/70 dark:border-blue-800/60 shadow-2xs"
                   aria-hidden="true"
                 />
               )}
               <span className="relative z-10 flex items-center gap-3 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon
+                  className={`w-4 h-4 shrink-0 transition-transform duration-150 ${
+                    isActive ? 'scale-105' : 'group-hover:translate-x-0.5'
+                  }`}
+                />
                 <span className="truncate">{item.label}</span>
               </span>
               {count > 0 && (
@@ -123,7 +127,7 @@ export function Sidebar({
         })}
       </nav>
 
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1">
+      <div className="p-4 border-t border-slate-200/80 dark:border-slate-800/80 bg-gradient-to-t from-slate-100/70 to-transparent dark:from-slate-950/50 dark:to-transparent text-xs text-slate-500 dark:text-slate-400 space-y-1">
         <p className="font-medium text-slate-700 dark:text-slate-300">Compliance Policy Active</p>
         <p className="leading-relaxed">Manual verification &amp; admin approval required before publishing.</p>
       </div>

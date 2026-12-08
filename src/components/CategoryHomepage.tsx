@@ -59,12 +59,15 @@ export function CategoryHomepage({
   const [guideOpen, setGuideOpen] = useState(false);
 
   return (
-    <section
+    <motion.section
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
       aria-label={`${title} overview`}
-      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+      className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800/90 rounded-xl overflow-hidden shadow-2xs transition-colors duration-200"
     >
       {/* Hero Banner Header */}
-      <div className="p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+      <div className="bg-hero-surface p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
         <div className="space-y-1.5 min-w-0">
           <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-red-600 dark:text-red-400">
             <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -91,10 +94,10 @@ export function CategoryHomepage({
                 whileHover={{ y: -1 }}
                 whileTap={{ scale: 0.985 }}
                 transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
-                className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-55 ${
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-55 ${
                   isPrimary
-                    ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-xs'
-                    : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white shadow-xs hover:shadow-sm'
+                    : 'border border-slate-200 dark:border-slate-700 bg-white/90 dark:bg-slate-950/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
                 }`}
               >
                 {ActionIcon && <ActionIcon className="w-4 h-4 shrink-0" />}
@@ -149,9 +152,13 @@ export function CategoryHomepage({
                       transition: { duration: 0.12 },
                     }
                   : {})}
-                className={`p-4 sm:px-5 text-left flex flex-col justify-between gap-1.5 transition-colors ${
-                  interactive ? 'cursor-pointer' : ''
-                } ${stat.active ? 'bg-blue-50/70 dark:bg-blue-950/30' : ''}`}
+                className={`p-4 sm:px-5 text-left flex flex-col justify-between gap-1.5 transition-all duration-150 ${
+                  interactive ? 'cursor-pointer hover:bg-slate-50/90 dark:hover:bg-slate-800/40' : ''
+                } ${
+                  stat.active
+                    ? 'bg-gradient-to-br from-blue-50/90 via-blue-50/50 to-sky-50/60 dark:from-blue-950/45 dark:via-blue-950/25 dark:to-indigo-950/35'
+                    : ''
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
@@ -205,6 +212,6 @@ export function CategoryHomepage({
           </motion.div>
         )}
       </AnimatePresence>
-    </section>
+    </motion.section>
   );
 }

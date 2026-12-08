@@ -2,12 +2,12 @@
 
 ## 1. Data Invariants
 1. **Verified Identity Required**: Every read/write requires `request.auth != null && request.auth.token.email_verified == true`.
-2. **Ownership & Role Isolation**: All operational collections (`advertiser_accounts`, `email_connections`, `advertisements`, `advertisement_templates`, `advertisement_locations`, `automation_tasks`, `automation_logs`, `integration_credentials`, `approval_requests`, `audit_logs`, `notifications`) enforce `ownerId == request.auth.uid` on create and read/list, or bootstrapped verified admin (`clintonweisei02@gmail.com`).
-3. **No Privilege Escalation**: Users creating `/users/{uid}` cannot assign themselves `admin` or `super_admin` roles unless they are the bootstrapped admin.
+2. **Single Authorized Admin & Read-Only Subscribers**: Only verified `adminmegaproads@gmail.com` may create, upload, edit, delete, or change records across all operational collections (`advertiser_accounts`, `email_connections`, `advertisements`, `advertisement_templates`, `advertisement_locations`, `automation_tasks`, `automation_logs`, `integration_credentials`, `approval_requests`, `audit_logs`, `notifications`, `verification_records`, `site_metrics`) and private Gmail OAuth token storage. All other Google accounts are strictly read-only **Subscribers** scoped to their own `ownerId == request.auth.uid` read queries.
+3. **No Privilege Escalation**: Non-admin users creating `/users/{uid}` may only create their own record with `role == 'subscriber'` and `status == 'ACTIVE'`. No other user may be promoted to `admin` or `super_admin`.
 4. **No Plaintext Credentials**: `advertiser_accounts` and `integration_credentials` schemas strictly reject any `password`, `refreshToken`, `cookie`, or `rawSecret` shadow fields via `keys().hasOnly(...)`.
 5. **Immutable Audit & Temporal Integrity**: `createdAt` must equal `request.time` on creation and cannot be mutated on update. `ownerId` cannot be reassigned on update. `audit_logs` and `automation_logs` are append-only (no client update/delete).
 6. **Path ID Hardening**: Single-document operations validate `isValidId(docId)` (`^[a-zA-Z0-9_\-]+$`, max 128 chars).
-7. **Terminal State Protection**: Rejected/Published advertisements and Approved/Rejected approval requests cannot be arbitrarily overwritten by non-admins.
+7. **Strict Subscriber Immutability**: Subscribers cannot update or delete existing profiles, operational records, private OAuth tokens, or global counters.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 1. **Unauthenticated Write**: Creating `/advertiser_accounts/acc1` with `auth == null` -> `PERMISSION_DENIED`.

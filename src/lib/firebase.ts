@@ -18,6 +18,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { ADMIN_ONLY_ERROR_MESSAGE, isAuthorizedAdminEmail } from './accessControl.ts';
 
 const app = initializeApp(firebaseConfig);
 const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
@@ -100,6 +101,9 @@ async function persistGoogleAccessToken(
   accessToken: string,
   email: string | null
 ): Promise<string> {
+  if (!auth.currentUser?.emailVerified || !isAuthorizedAdminEmail(auth.currentUser?.email)) {
+    throw new Error(ADMIN_ONLY_ERROR_MESSAGE);
+  }
   const safeUid = sanitizeFirestoreId(uid);
   const path = getPrivateGmailOAuthPath(safeUid);
   const tokenRef = getPrivateGmailOAuthRef(safeUid);
@@ -136,7 +140,13 @@ async function persistGoogleAccessToken(
 }
 
 export async function loadPersistedGoogleAccessToken(uid: string): Promise<string | null> {
-  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid || !auth.currentUser.emailVerified) {
+  if (
+    !uid ||
+    !auth.currentUser ||
+    auth.currentUser.uid !== uid ||
+    !auth.currentUser.emailVerified ||
+    !isAuthorizedAdminEmail(auth.currentUser.email)
+  ) {
     return null;
   }
   const tokenRef = getPrivateGmailOAuthRef(uid);
@@ -249,7 +259,10 @@ export async function reconnectGmailOAuth(): Promise<{
   }
   inFlightGmailOAuth = (async () => {
     const primaryUser = auth.currentUser;
-    const targetAuth = primaryUser ? getGmailOAuthClientAuth() : auth;
+    if (!primaryUser?.emailVerified || !isAuthorizedAdminEmail(primaryUser?.email)) {
+      throw new Error(ADMIN_ONLY_ERROR_MESSAGE);
+    }
+    const targetAuth = getGmailOAuthClientAuth();
     try {
       isSigningIn = true;
       const result = await signInWithPopup(targetAuth, gmailGoogleProvider);

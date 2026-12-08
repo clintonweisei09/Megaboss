@@ -1,7 +1,6 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocs,
   query,
   serverTimestamp,
@@ -9,36 +8,12 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import { ADMIN_ONLY_ERROR_MESSAGE, isAuthorizedAdminEmail } from './accessControl.ts';
 import { SAMPLE_ACCOUNT_RECORDS } from '../data/sampleAccounts.ts';
 
 export const DEMO_ACCOUNT_RECORDS = SAMPLE_ACCOUNT_RECORDS;
 
-async function hasSuperAdminRole(uid: string, email: string | null | undefined): Promise<boolean> {
-  if ((email || '').toLowerCase() === 'clintonweisei02@gmail.com') {
-    return true;
-  }
-  try {
-    const userSnap = await getDoc(doc(db, 'users', uid));
-    if (userSnap.exists()) {
-      const data = userSnap.data() as { role?: string; status?: string };
-      if (data.role === 'super_admin' && data.status === 'ACTIVE') {
-        return true;
-      }
-    }
-    const adminSnap = await getDoc(doc(db, 'admins', uid));
-    if (adminSnap.exists()) {
-      const data = adminSnap.data() as { role?: string };
-      if (data.role === 'super_admin' || data.role === 'admin') {
-        return true;
-      }
-    }
-  } catch {
-    // Non-admin users may not have access to /admins/{uid}; treat as non-admin unless verified above
-  }
-  return false;
-}
-
-async function assertCanSeedDemoRecords(targetOwnerId: string): Promise<void> {
+async function assertCanSeedDemoRecords(_targetOwnerId: string): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
     handleFirestoreError(
@@ -47,23 +22,9 @@ async function assertCanSeedDemoRecords(targetOwnerId: string): Promise<void> {
       'demo_seed_batch'
     );
   }
-  if (!currentUser.emailVerified) {
+  if (!currentUser.emailVerified || !isAuthorizedAdminEmail(currentUser.email)) {
     handleFirestoreError(
-      new Error('Verified email required before seeding demo records.'),
-      OperationType.WRITE,
-      'demo_seed_batch'
-    );
-  }
-
-  const isOwner = currentUser.uid === targetOwnerId;
-  if (isOwner) {
-    return;
-  }
-
-  const isSuperAdmin = await hasSuperAdminRole(currentUser.uid, currentUser.email);
-  if (!isSuperAdmin) {
-    handleFirestoreError(
-      new Error('Insufficient permissions: requires super_admin role or matching user ownership.'),
+      new Error(ADMIN_ONLY_ERROR_MESSAGE),
       OperationType.WRITE,
       'demo_seed_batch'
     );
@@ -102,43 +63,119 @@ export async function seedTenAuthorizedDemoRecords(ownerId: string, actorEmail: 
   const accDocId = (baseId: string) => `${ns}-${baseId}`;
   const adDocId = (baseId: string) => `${ns}-${baseId}`;
 
-  // Batch 1: Accounts (must commit before advertisements and verification_records reference them)
-  const existingAccountsInfo = await getExistingOwnerDocs('advertiser_accounts', ownerId);
-  const resolvedAccountIdByCode = new Map<string, string>(existingAccountsInfo.accountCodeToId);
+  // Batch 1: Prefer existing imported Production accounts (ACTIVE first) as permanent default Demo Sandbox records
+  const ownerAccountsSnap = await getDocs(
+    query(collection(db, 'advertiser_accounts'), where('ownerId', '==', ownerId))
+  );
+  const existingIds = new Set<string>();
+  const existingDemoCodes = new Set<string>();
+  const resolvedAccountIdByCode = new Map<string, string>();
+  const prodDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
+  const legacyDemoStubIds: string[] = [];
+
+  ownerAccountsSnap.docs.forEach((d) => {
+    existingIds.add(d.id);
+    const data = d.data() as Record<string, unknown>;
+    const code = typeof data.accountCode === 'string' ? data.accountCode : '';
+    const env = typeof data.environment === 'string' ? data.environment : '';
+    if (code) {
+      resolvedAccountIdByCode.set(code, d.id);
+    }
+    if (env === 'production') {
+      prodDocs.push({ id: d.id, data });
+    } else if (env === 'demo_sandbox') {
+      if (code) existingDemoCodes.add(code.toLowerCase());
+      if (code.startsWith('MP-DEMO-')) {
+        legacyDemoStubIds.push(d.id);
+      }
+    }
+  });
+
+  const activeProdDocs = prodDocs.filter((p) => p.data.status === 'ACTIVE');
+  const preferredProdDocs = activeProdDocs.length > 0 ? activeProdDocs : prodDocs;
+
   const batch1 = writeBatch(db);
   let batch1Writes = 0;
 
-  DEMO_ACCOUNT_RECORDS.forEach((acc) => {
-    const docId = accDocId(acc.id);
-    if (existingAccountsInfo.ids.has(docId) || existingAccountsInfo.accountCodeToId.has(acc.accountCode)) {
-      if (!resolvedAccountIdByCode.has(acc.accountCode)) {
-        resolvedAccountIdByCode.set(acc.accountCode, docId);
+  if (preferredProdDocs.length > 0) {
+    preferredProdDocs.forEach(({ data }, idx) => {
+      const code = String(data.accountCode || `MP-IMP-${idx + 1}`).slice(0, 40);
+      if (existingDemoCodes.has(code.toLowerCase())) return;
+      existingDemoCodes.add(code.toLowerCase());
+      const docRef = doc(collection(db, 'advertiser_accounts'));
+      resolvedAccountIdByCode.set(code, docRef.id);
+      const clone: Record<string, unknown> = {
+        ownerId,
+        accountCode: code,
+        advertiserName: String(data.advertiserName || code).slice(0, 120),
+        businessIdentifier: String(data.businessIdentifier || 'BIZ-NY-101').slice(0, 120),
+        email: String(data.email || safeEmail).slice(0, 160),
+        status: 'ACTIVE',
+        verificationStatus: 'VERIFIED_MANUAL',
+        availabilityStatus: 'AVAILABLE',
+        primaryState: String(data.primaryState || 'NY').slice(0, 2).toUpperCase(),
+        primaryCity: String(data.primaryCity || 'New York City').slice(0, 80),
+        targetZip: String(data.targetZip || '10019').slice(0, 10),
+        environment: 'demo_sandbox',
+        tokenBalance: typeof data.tokenBalance === 'number' ? Math.round(data.tokenBalance) : 30,
+        notes: String(data.notes || 'Default Demo Sandbox account synced from active Production directory.').slice(0, 1000),
+        lastSyncedAt: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (typeof data.profileTokenPrefix === 'string' && data.profileTokenPrefix) {
+        clone.profileTokenPrefix = data.profileTokenPrefix.slice(0, 40);
       }
-      return;
-    }
-    resolvedAccountIdByCode.set(acc.accountCode, docId);
-    batch1.set(doc(db, 'advertiser_accounts', docId), {
-      ownerId,
-      accountCode: acc.accountCode,
-      advertiserName: acc.advertiserName,
-      businessIdentifier: acc.businessIdentifier,
-      email: acc.email,
-      status: acc.status,
-      verificationStatus: acc.verificationStatus,
-      availabilityStatus: acc.availabilityStatus,
-      primaryState: acc.primaryState,
-      primaryCity: acc.primaryCity,
-      targetZip: acc.targetZip,
-      environment: 'demo_sandbox',
-      tokenBalance: acc.tokenBalance,
-      profileTokenPrefix: `mm_int_${acc.accountCode.toLowerCase()}`,
-      notes: acc.notes,
-      lastSyncedAt: nowIso,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      if (typeof data.age === 'number' && Number.isInteger(data.age) && data.age >= 18 && data.age <= 99) {
+        clone.age = data.age;
+      }
+      if (typeof data.mobileNumber === 'string' && data.mobileNumber.trim()) {
+        clone.mobileNumber = data.mobileNumber.trim().slice(0, 24);
+      }
+      if (typeof data.profilePhotoUrl === 'string' && data.profilePhotoUrl.trim()) {
+        clone.profilePhotoUrl = data.profilePhotoUrl.trim();
+      }
+      batch1.set(docRef, clone);
+      batch1Writes += 1;
     });
-    batch1Writes += 1;
-  });
+
+    legacyDemoStubIds.forEach((stubId) => {
+      batch1.delete(doc(db, 'advertiser_accounts', stubId));
+      batch1Writes += 1;
+    });
+  } else {
+    DEMO_ACCOUNT_RECORDS.forEach((acc) => {
+      const docId = accDocId(acc.id);
+      if (existingIds.has(docId) || existingDemoCodes.has(acc.accountCode.toLowerCase())) {
+        if (!resolvedAccountIdByCode.has(acc.accountCode)) {
+          resolvedAccountIdByCode.set(acc.accountCode, docId);
+        }
+        return;
+      }
+      resolvedAccountIdByCode.set(acc.accountCode, docId);
+      batch1.set(doc(db, 'advertiser_accounts', docId), {
+        ownerId,
+        accountCode: acc.accountCode,
+        advertiserName: acc.advertiserName,
+        businessIdentifier: acc.businessIdentifier,
+        email: acc.email,
+        status: acc.status,
+        verificationStatus: acc.verificationStatus,
+        availabilityStatus: acc.availabilityStatus,
+        primaryState: acc.primaryState,
+        primaryCity: acc.primaryCity,
+        targetZip: acc.targetZip,
+        environment: 'demo_sandbox',
+        tokenBalance: acc.tokenBalance,
+        profileTokenPrefix: `mm_int_${acc.accountCode.toLowerCase()}`,
+        notes: acc.notes,
+        lastSyncedAt: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch1Writes += 1;
+    });
+  }
 
   if (batch1Writes > 0) {
     try {

@@ -88,10 +88,10 @@ export function AuthGateScreen({
   const [imgFailed, setImgFailed] = useState(false);
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-auth-canvas text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-200">
       {/* Minimal Single-Row Header */}
-      <header className="h-16 px-6 lg:px-10 border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-8 shrink-0">
-        <span className="font-display text-lg font-bold tracking-tight text-red-600 dark:text-red-400 whitespace-nowrap shrink-0">
+      <header className="h-16 px-6 lg:px-10 bg-white/75 dark:bg-slate-950/70 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-8 shrink-0">
+        <span className="font-display text-lg font-bold tracking-tight bg-gradient-to-r from-red-600 to-rose-600 dark:from-red-400 dark:to-rose-400 bg-clip-text text-transparent whitespace-nowrap shrink-0">
           MegaManager
         </span>
 
@@ -130,7 +130,7 @@ export function AuthGateScreen({
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{ opacity: 1, scale: 1 }}
                 transition={{ duration: 0.2, delay: 0.04, ease: [0.16, 1, 0.3, 1] }}
-                className="w-11 h-11 rounded-xl bg-slate-900 dark:bg-indigo-600 text-white flex items-center justify-center shadow-xs"
+                className="w-11 h-11 rounded-xl bg-gradient-to-br from-slate-900 via-slate-800 to-blue-900 dark:from-blue-600 dark:to-indigo-600 text-white flex items-center justify-center shadow-sm"
               >
                 <ShieldCheck className="w-5 h-5" />
               </motion.div>

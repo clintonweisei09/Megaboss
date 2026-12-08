@@ -16,30 +16,16 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'clintonweisei02@gmail.com';
+    function isAuthorizedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'adminmegaproads@gmail.com';
     }
 
     function isSuperAdmin() {
-      return isBootstrappedAdmin() || (
-        isVerifiedUser() &&
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'super_admin' &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'ACTIVE'
-      );
+      return isAuthorizedAdmin();
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() || isSuperAdmin() || (
-        isVerifiedUser() && (
-          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-          (
-            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'ACTIVE'
-          )
-        )
-      );
+      return isAuthorizedAdmin();
     }
 
     function isValidId(id) {
@@ -65,7 +51,7 @@ service cloud.firestore {
         data.uid is string && isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
-        data.role in ['super_admin', 'admin', 'reviewer'] &&
+        data.role in ['super_admin', 'subscriber', 'admin', 'reviewer'] &&
         data.status in ['ACTIVE', 'SUSPENDED'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -345,42 +331,40 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    // Admins collection
+    // Admins collection (only adminmegaproads@gmail.com holds admin privilege)
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && (isOwner(adminId) || isSuperAdmin());
       allow list: if isSuperAdmin();
       allow create, update, delete: if isValidId(adminId) && isSuperAdmin();
     }
 
-    // Users collection
+    // Users collection (non-admin Google accounts may only bootstrap their own read-only subscriber profile)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin() || isAdmin());
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
       allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(userId) && isVerifiedUser() && isValidUserProfile(incoming()) &&
-        (incoming().uid == request.auth.uid || isSuperAdmin() || isAdmin()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (isSuperAdmin() || incoming().role == 'reviewer');
-      allow update: if isValidId(userId) && isVerifiedUser() && isValidUserProfile(incoming()) &&
-        (incoming().uid == existing().uid || isSuperAdmin()) &&
+        (
+          (isSuperAdmin() && (incoming().role == 'subscriber' || (incoming().uid == request.auth.uid && incoming().role == 'super_admin'))) ||
+          (isOwner(userId) && incoming().uid == request.auth.uid && incoming().role == 'subscriber' && incoming().status == 'ACTIVE')
+        );
+      allow update: if isValidId(userId) && isSuperAdmin() && isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (
-          isSuperAdmin() ||
-          isAdmin() ||
-          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']))
-        );
+        (incoming().role == 'subscriber' || (incoming().uid == request.auth.uid && incoming().role == 'super_admin'));
       allow delete: if isValidId(userId) && isSuperAdmin();
 
-      // Strictly owner-private OAuth token storage (never accessible to list queries or other admins)
+      // Strictly owner-private OAuth token storage (adminmegaproads@gmail.com only; never listable)
       match /private/{docId} {
-        allow get: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId);
+        allow get: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) && isSuperAdmin();
         allow list: if false;
-        allow create: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) &&
+        allow create: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) && isSuperAdmin() &&
           isValidUserPrivateOAuth(incoming(), userId) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
-        allow update: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) &&
+        allow update: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) && isSuperAdmin() &&
           isValidUserPrivateOAuth(incoming(), userId) &&
           incoming().uid == existing().uid &&
           incoming().createdAt == existing().createdAt &&
@@ -388,257 +372,181 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'gmailAccessToken', 'gmailEmail', 'expiresAtMs', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId);
+        allow delete: if isValidId(userId) && docId == 'gmail_oauth' && isOwner(userId) && isSuperAdmin();
       }
     }
 
-    // Advertiser accounts (saved permanently; only super_admin/owner or admin may edit or remove)
+    // Advertiser accounts (strictly read-only for Subscribers; only adminmegaproads@gmail.com may write)
     match /advertiser_accounts/{accountId} {
-      allow get: if isValidId(accountId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(accountId) && isVerifiedUser() && isValidAdvertiserAccount(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(accountId) && isVerifiedUser() && isValidAdvertiserAccount(incoming()) &&
-        (isSuperAdmin() || isAdmin()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
-      allow delete: if isValidId(accountId) && (isSuperAdmin() || isAdmin());
-    }
-
-    // Email connections
-    match /email_connections/{connectionId} {
-      allow get: if isValidId(connectionId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(connectionId) && isVerifiedUser() && isValidEmailConnection(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(connectionId) && isVerifiedUser() && isValidEmailConnection(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          isSuperAdmin() ||
-          isAdmin() ||
-          (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'email', 'provider', 'connectionHealth', 'verificationStatus',
-            'confirmationMessageCount', 'lastCheckedAt', 'environment', 'updatedAt'
-          ]))
-        );
-      allow delete: if isValidId(connectionId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Advertisements (owner and super_admin/admin can edit any of their advertisement fields including after posting)
-    match /advertisements/{adId} {
-      allow get: if isValidId(adId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(adId) && isVerifiedUser() && isValidAdvertisement(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (exists(/databases/$(database)/documents/advertiser_accounts/$(incoming().accountId)) || isSuperAdmin() || isAdmin());
-      allow update: if isValidId(adId) && isVerifiedUser() && isValidAdvertisement(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          isSuperAdmin() ||
-          isAdmin() ||
-          (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'title', 'category', 'description', 'accountId', 'accountCode', 'targetState', 'targetCity', 'targetZip',
-            'imageUrls', 'status', 'publishMode', 'confirmationRef', 'environment', 'updatedAt'
-          ]))
-        );
-      allow delete: if isValidId(adId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Advertisement templates
-    match /advertisement_templates/{templateId} {
-      allow get: if isValidId(templateId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(templateId) && isVerifiedUser() && isValidTemplate(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(templateId) && isVerifiedUser() && isValidTemplate(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (isSuperAdmin() || isAdmin() || (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'category', 'titleTemplate', 'descriptionTemplate', 'defaultState', 'defaultCity', 'updatedAt'
-        ])));
-      allow delete: if isValidId(templateId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Advertisement locations
-    match /advertisement_locations/{locationId} {
-      allow get: if isValidId(locationId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(locationId) && isVerifiedUser() && isValidAdLocation(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(locationId) && isVerifiedUser() && isValidAdLocation(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (isSuperAdmin() || isAdmin() || (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-          'campaignName', 'adId', 'accountId', 'status', 'city', 'stateCode', 'stateName', 'zipCode', 'lat', 'lng', 'environment', 'updatedAt'
-        ])));
-      allow delete: if isValidId(locationId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Automation tasks
-    match /automation_tasks/{taskId} {
-      allow get: if isValidId(taskId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(taskId) && isVerifiedUser() && isValidAutomationTask(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(taskId) && isVerifiedUser() && isValidAutomationTask(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (isSuperAdmin() || isAdmin() || (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'taskType', 'targetId', 'status', 'retryCount', 'maxRetries', 'lastError', 'scheduleCron', 'requiresManualApproval', 'environment', 'updatedAt'
-        ])));
-      allow delete: if isValidId(taskId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Automation logs (append-only)
-    match /automation_logs/{logId} {
-      allow get: if isValidId(logId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(logId) && isVerifiedUser() && isValidAutomationLog(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
-    }
-
-    // Integration credentials & internal tokens
-    match /integration_credentials/{tokenId} {
-      allow get: if isValidId(tokenId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(tokenId) && isVerifiedUser() && isValidCredential(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(tokenId) && isVerifiedUser() && isValidCredential(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (isSuperAdmin() || isAdmin() || (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-          'label', 'tokenKind', 'provider', 'status', 'health', 'scopes', 'tokenPrefix', 'tokenHash', 'expiresAt', 'updatedAt'
-        ])));
-      allow delete: if isValidId(tokenId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Approval requests
-    match /approval_requests/{approvalId} {
-      allow get: if isValidId(approvalId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(approvalId) && isVerifiedUser() && isValidApprovalRequest(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        (incoming().status == 'PENDING' || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(approvalId) && isVerifiedUser() && isValidApprovalRequest(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          isSuperAdmin() ||
-          isAdmin() ||
-          (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'requestType', 'targetId', 'targetTitle', 'accountCode', 'requestedByEmail',
-            'status', 'reviewerEmail', 'reviewNotes', 'confirmationEvidence', 'environment', 'updatedAt'
-          ]))
-        );
-      allow delete: if isValidId(approvalId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-    }
-
-    // Audit logs (append-only)
-    match /audit_logs/{auditId} {
-      allow get: if isValidId(auditId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(auditId) && isVerifiedUser() && isValidAuditLog(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
-    }
-
-    // Notifications
-    match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
+      allow get: if isValidId(accountId) && (isOwner(existing().ownerId) || isSuperAdmin());
       allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(notificationId) && isVerifiedUser() && isValidNotification(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
+      allow create: if isValidId(accountId) && isSuperAdmin() && isValidAdvertiserAccount(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(notificationId) && isVerifiedUser() && isValidNotification(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
+      allow update: if isValidId(accountId) && isSuperAdmin() && isValidAdvertiserAccount(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (isSuperAdmin() || isAdmin() || (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'message', 'severity', 'read', 'updatedAt'
-        ])));
-      allow delete: if isValidId(notificationId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(accountId) && isSuperAdmin();
     }
 
-    // Verification records (stores masked phone & provider reference IDs only; no raw ID docs)
-    match /verification_records/{verificationId} {
-      allow get: if isValidId(verificationId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
-      allow list: if isSuperAdmin() || isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
-      allow create: if isValidId(verificationId) && isVerifiedUser() && isValidVerificationRecord(incoming()) &&
-        (incoming().ownerId == request.auth.uid || isSuperAdmin() || isAdmin()) &&
+    // Email connections (strictly read-only for Subscribers; only adminmegaproads@gmail.com may write)
+    match /email_connections/{connectionId} {
+      allow get: if isValidId(connectionId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(connectionId) && isSuperAdmin() && isValidEmailConnection(incoming()) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (exists(/databases/$(database)/documents/advertiser_accounts/$(incoming().accountId)) || isSuperAdmin() || isAdmin());
-      allow update: if isValidId(verificationId) && isVerifiedUser() && isValidVerificationRecord(incoming()) &&
-        (incoming().ownerId == existing().ownerId || isSuperAdmin() || isAdmin()) &&
-        (incoming().accountId == existing().accountId || isSuperAdmin() || isAdmin()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(connectionId) && isSuperAdmin() && isValidEmailConnection(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          isSuperAdmin() ||
-          isAdmin() ||
-          (isOwner(existing().ownerId) && incoming().diff(existing()).affectedKeys().hasOnly([
-            'accountCode', 'verificationType', 'providerName', 'providerRefId', 'phoneMasked',
-            'ageConfirmed18Plus', 'isDemoSimulated', 'kycDecisionNotes', 'reviewerEmail',
-            'status', 'expiresAt', 'verifiedAt', 'lastCheckedAt', 'environment', 'updatedAt'
-          ]))
-        );
-      allow delete: if isValidId(verificationId) && (isOwner(existing().ownerId) || isSuperAdmin() || isAdmin());
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(connectionId) && isSuperAdmin();
     }
 
-    // Persistent website visitor and total view counters
+    // Advertisements (strictly read-only for Subscribers; only adminmegaproads@gmail.com may write)
+    match /advertisements/{adId} {
+      allow get: if isValidId(adId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(adId) && isSuperAdmin() && isValidAdvertisement(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(adId) && isSuperAdmin() && isValidAdvertisement(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(adId) && isSuperAdmin();
+    }
+
+    // Advertisement templates (only adminmegaproads@gmail.com may write)
+    match /advertisement_templates/{templateId} {
+      allow get: if isValidId(templateId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(templateId) && isSuperAdmin() && isValidTemplate(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(templateId) && isSuperAdmin() && isValidTemplate(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(templateId) && isSuperAdmin();
+    }
+
+    // Advertisement locations (only adminmegaproads@gmail.com may write)
+    match /advertisement_locations/{locationId} {
+      allow get: if isValidId(locationId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(locationId) && isSuperAdmin() && isValidAdLocation(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(locationId) && isSuperAdmin() && isValidAdLocation(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(locationId) && isSuperAdmin();
+    }
+
+    // Automation tasks (only adminmegaproads@gmail.com may write)
+    match /automation_tasks/{taskId} {
+      allow get: if isValidId(taskId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(taskId) && isSuperAdmin() && isValidAutomationTask(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId) && isSuperAdmin() && isValidAutomationTask(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(taskId) && isSuperAdmin();
+    }
+
+    // Automation logs (append-only; only adminmegaproads@gmail.com may append)
+    match /automation_logs/{logId} {
+      allow get: if isValidId(logId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(logId) && isSuperAdmin() && isValidAutomationLog(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Integration credentials & internal tokens (only adminmegaproads@gmail.com may write)
+    match /integration_credentials/{tokenId} {
+      allow get: if isValidId(tokenId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(tokenId) && isSuperAdmin() && isValidCredential(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(tokenId) && isSuperAdmin() && isValidCredential(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(tokenId) && isSuperAdmin();
+    }
+
+    // Approval requests (only adminmegaproads@gmail.com may write)
+    match /approval_requests/{approvalId} {
+      allow get: if isValidId(approvalId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(approvalId) && isSuperAdmin() && isValidApprovalRequest(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(approvalId) && isSuperAdmin() && isValidApprovalRequest(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(approvalId) && isSuperAdmin();
+    }
+
+    // Audit logs (append-only; only adminmegaproads@gmail.com may append)
+    match /audit_logs/{auditId} {
+      allow get: if isValidId(auditId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(auditId) && isSuperAdmin() && isValidAuditLog(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Notifications (only adminmegaproads@gmail.com may write)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(notificationId) && isSuperAdmin() && isValidNotification(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(notificationId) && isSuperAdmin() && isValidNotification(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(notificationId) && isSuperAdmin();
+    }
+
+    // Verification records (only adminmegaproads@gmail.com may write; no raw ID docs stored)
+    match /verification_records/{verificationId} {
+      allow get: if isValidId(verificationId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(verificationId) && isSuperAdmin() && isValidVerificationRecord(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(verificationId) && isSuperAdmin() && isValidVerificationRecord(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().accountId == existing().accountId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(verificationId) && isSuperAdmin();
+    }
+
+    // Persistent website visitor and total view counters (read-only for Subscribers; adminmegaproads@gmail.com may write)
     match /site_metrics/{metricId} {
       allow get: if isValidId(metricId) && metricId == 'global' && isVerifiedUser();
       allow list: if false;
-      allow create: if isValidId(metricId) && metricId == 'global' && isVerifiedUser() &&
+      allow create: if isValidId(metricId) && metricId == 'global' && isSuperAdmin() &&
         isValidSiteMetrics(incoming()) &&
-        incoming().totalVisitors <= 100 &&
-        incoming().totalViews <= 100 &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(metricId) && metricId == 'global' && isVerifiedUser() &&
+      allow update: if isValidId(metricId) && metricId == 'global' && isSuperAdmin() &&
         isValidSiteMetrics(incoming()) &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          isSuperAdmin() ||
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['totalVisitors', 'totalViews', 'updatedAt']) &&
-            incoming().totalVisitors >= existing().totalVisitors &&
-            incoming().totalVisitors <= existing().totalVisitors + 10 &&
-            incoming().totalViews >= existing().totalViews &&
-            incoming().totalViews <= existing().totalViews + 25
-          )
-        );
+        incoming().updatedAt == request.time;
       allow delete: if isValidId(metricId) && isSuperAdmin();
     }
   }

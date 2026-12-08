@@ -83,7 +83,7 @@ export function IntegrationsView({
 
   const handleToggleIntegration = async (item: IntegrationOverviewItem) => {
     if (!canManage) {
-      onNotify('Administrator Required', 'Only admin or super_admin operators can toggle integrations.', 'warning');
+      onNotify('Administrator Required', 'Only adminmegaproads@gmail.com can toggle integrations.', 'warning');
       return;
     }
     setBusyCategory(item.category);
@@ -121,7 +121,7 @@ export function IntegrationsView({
 
   const handleCheckConnection = async (category: IntegrationCategory) => {
     if (!canManage) {
-      onNotify('Administrator Required', 'Only admin or super_admin operators can run connection checks.', 'warning');
+      onNotify('Administrator Required', 'Only adminmegaproads@gmail.com can run connection checks.', 'warning');
       return;
     }
     setBusyCategory(category);
@@ -159,7 +159,7 @@ export function IntegrationsView({
 
   const handleCheckAll = async () => {
     if (!canManage) {
-      onNotify('Administrator Required', 'Only admin or super_admin operators can test connections.', 'warning');
+      onNotify('Administrator Required', 'Only adminmegaproads@gmail.com can test connections.', 'warning');
       return;
     }
     setCheckingAll(true);

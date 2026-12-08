@@ -16,7 +16,7 @@ export type AvailabilityStatus = 'AVAILABLE' | 'PAUSED' | 'RESTRICTED';
 
 export type EnvironmentMode = 'demo_sandbox' | 'production';
 
-export type UserRole = 'super_admin' | 'admin' | 'reviewer';
+export type UserRole = 'super_admin' | 'subscriber' | 'admin' | 'reviewer';
 
 export interface UserProfile {
   id?: string;
