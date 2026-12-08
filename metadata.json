@@ -1,0 +1,6 @@
+{
+  "name": "MegaManager — Account & Advertisement Management System",
+  "description": "Compliant SaaS platform for managing authorized advertiser accounts, US location targeting, Gmail confirmation tracking, and manual approval advertisement workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

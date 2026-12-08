@@ -1,0 +1,393 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Administrator or reviewer profile linked to Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "reviewer"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "UserPrivateOAuth": {
+      "title": "UserPrivateOAuth",
+      "description": "Strictly owner-private Gmail OAuth access token record stored under users/{userId}/private/gmail_oauth for cross-refresh continuity.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gmailAccessToken": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "gmailEmail": { "type": "string", "maxLength": 160 },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "gmailAccessToken", "gmailEmail", "expiresAtMs", "createdAt", "updatedAt"]
+    },
+    "AdvertiserAccount": {
+      "title": "AdvertiserAccount",
+      "description": "Authorized MegaPersonals advertiser account metadata (no plaintext passwords).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountCode": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "advertiserName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "businessIdentifier": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["ACTIVE", "PENDING_VERIFICATION", "PENDING_APPROVAL", "SUSPENDED", "DISABLED", "FAILED"] },
+        "verificationStatus": { "type": "string", "enum": ["VERIFIED_MANUAL", "PENDING_CONFIRMATION", "UNVERIFIED", "REJECTED"] },
+        "availabilityStatus": { "type": "string", "enum": ["AVAILABLE", "PAUSED", "RESTRICTED"] },
+        "primaryState": { "type": "string", "minLength": 2, "maxLength": 2 },
+        "primaryCity": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetZip": { "type": "string", "minLength": 5, "maxLength": 10 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "tokenBalance": { "type": "integer" },
+        "profileTokenPrefix": { "type": "string", "maxLength": 40 },
+        "age": { "type": "integer" },
+        "mobileNumber": { "type": "string", "maxLength": 24 },
+        "profilePhotoUrl": { "type": "string", "maxLength": 200000 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "accountCode",
+        "advertiserName",
+        "businessIdentifier",
+        "email",
+        "status",
+        "verificationStatus",
+        "availabilityStatus",
+        "primaryState",
+        "primaryCity",
+        "targetZip",
+        "environment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EmailConnection": {
+      "title": "EmailConnection",
+      "description": "Authorized Gmail OAuth connection metadata (no refresh tokens or secrets stored).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "provider": { "type": "string", "enum": ["google_gmail_oauth"] },
+        "connectionHealth": { "type": "string", "enum": ["HEALTHY", "TOKEN_EXPIRED", "DISCONNECTED", "NEEDS_REAUTH"] },
+        "verificationStatus": { "type": "string", "enum": ["CONFIRMED", "PENDING", "UNCONFIRMED"] },
+        "confirmationMessageCount": { "type": "integer" },
+        "lastCheckedAt": { "type": "string", "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "email",
+        "provider",
+        "connectionHealth",
+        "verificationStatus",
+        "confirmationMessageCount",
+        "environment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Advertisement": {
+      "title": "Advertisement",
+      "description": "Advertisement draft, approval request, and confirmed publication record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "category": { "type": "string", "enum": ["WOMEN SEEK MEN", "MEN SEEK WOMEN", "COUPLES", "TRANS", "MASSAGE_WELLNESS"] },
+        "description": { "type": "string", "minLength": 10, "maxLength": 2000 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountCode": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "targetState": { "type": "string", "minLength": 2, "maxLength": 2 },
+        "targetCity": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetZip": { "type": "string", "minLength": 5, "maxLength": 10 },
+        "imageUrls": { "type": "array" },
+        "status": { "type": "string", "enum": ["DRAFT", "PENDING_APPROVAL", "APPROVED_READY", "MANUAL_PUBLISH_REQUIRED", "PUBLISHED_CONFIRMED", "PAUSED", "REJECTED"] },
+        "publishMode": { "type": "string", "enum": ["MANUAL_HANDOFF", "AUTHORIZED_INTEGRATION"] },
+        "confirmationRef": { "type": "string", "maxLength": 120 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "category",
+        "description",
+        "accountId",
+        "accountCode",
+        "targetState",
+        "targetCity",
+        "targetZip",
+        "imageUrls",
+        "status",
+        "publishMode",
+        "environment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdvertisementTemplate": {
+      "title": "AdvertisementTemplate",
+      "description": "Reusable advertisement template for compliant editing.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "category": { "type": "string", "enum": ["WOMEN SEEK MEN", "MEN SEEK WOMEN", "COUPLES", "TRANS", "MASSAGE_WELLNESS"] },
+        "titleTemplate": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "descriptionTemplate": { "type": "string", "minLength": 10, "maxLength": 2000 },
+        "defaultState": { "type": "string", "minLength": 2, "maxLength": 2 },
+        "defaultCity": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "category", "titleTemplate", "descriptionTemplate", "defaultState", "defaultCity", "createdAt", "updatedAt"]
+    },
+    "AdvertisementLocation": {
+      "title": "AdvertisementLocation",
+      "description": "US State/City/ZIP campaign targeting entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "campaignName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "adId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "stateCode": { "type": "string", "minLength": 2, "maxLength": 2 },
+        "stateName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "zipCode": { "type": "string", "minLength": 5, "maxLength": 10 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SCHEDULED", "PAUSED"] },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "campaignName", "adId", "accountId", "stateCode", "stateName", "city", "zipCode", "lat", "lng", "status", "environment", "createdAt", "updatedAt"]
+    },
+    "AutomationTask": {
+      "title": "AutomationTask",
+      "description": "Compliant automation task (status sync, inbox scan, draft prep, approval checkpoint).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "taskType": { "type": "string", "enum": ["ACCOUNT_SYNC", "GMAIL_CONFIRMATION_SCAN", "DRAFT_PREP", "APPROVAL_DISPATCH", "RETRY_RECOVERY", "VERIFICATION_SYNC", "VERIFICATION_REMINDER"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["QUEUED", "RUNNING", "AWAITING_APPROVAL", "COMPLETED", "FAILED", "PAUSED"] },
+        "scheduleCron": { "type": "string", "maxLength": 64 },
+        "retryCount": { "type": "integer" },
+        "maxRetries": { "type": "integer" },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "requiresManualApproval": { "type": "boolean" },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "taskType", "targetId", "status", "retryCount", "maxRetries", "requiresManualApproval", "environment", "createdAt", "updatedAt"]
+    },
+    "AutomationLog": {
+      "title": "AutomationLog",
+      "description": "Execution history log entry for automation tasks.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "taskName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "taskType": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "level": { "type": "string", "enum": ["INFO", "WARN", "ERROR", "SUCCESS"] },
+        "message": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "taskId", "taskName", "taskType", "level", "message", "environment", "createdAt"]
+    },
+    "IntegrationCredential": {
+      "title": "IntegrationCredential",
+      "description": "Non-secret metadata for official API integrations and hashed internal application tokens.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "tokenKind": { "type": "string", "enum": ["OFFICIAL_API_CREDENTIAL", "INTERNAL_APP_TOKEN"] },
+        "provider": { "type": "string", "enum": ["GMAIL_OAUTH", "GOOGLE_MAPS", "GEMINI_SERVER", "MEGAMANAGER_INTERNAL"] },
+        "tokenPrefix": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "tokenHash": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["ACTIVE", "ROTATED", "REVOKED", "EXPIRED"] },
+        "health": { "type": "string", "enum": ["HEALTHY", "DEGRADED", "REVOKED"] },
+        "scopes": { "type": "array" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "label", "tokenKind", "provider", "tokenPrefix", "tokenHash", "status", "health", "scopes", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "ApprovalRequest": {
+      "title": "ApprovalRequest",
+      "description": "Administrator manual approval checkpoint record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestType": { "type": "string", "enum": ["PUBLISH_AD", "ACCOUNT_ACTIVATION", "BULK_CSV_IMPORT"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetTitle": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "accountCode": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "requestedByEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "reviewerEmail": { "type": "string", "maxLength": 160 },
+        "reviewNotes": { "type": "string", "maxLength": 500 },
+        "confirmationEvidence": { "type": "string", "maxLength": 200 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "requestType", "targetId", "targetTitle", "accountCode", "requestedByEmail", "status", "environment", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Administrator action audit trail entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "resourceType": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "resourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "actorUid", "actorEmail", "action", "resourceType", "resourceId", "summary", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "System and approval notification.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 400 },
+        "severity": { "type": "string", "enum": ["info", "success", "warning", "error"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "message", "severity", "read", "createdAt", "updatedAt"]
+    },
+    "VerificationRecord": {
+      "title": "VerificationRecord",
+      "description": "Authorized phone, 18+ age, AgeSmart.eu, identity, and KYC verification workflow reference record (stores reference IDs and masked phone only).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountCode": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "verificationType": { "type": "string", "enum": ["PHONE", "AGE_18", "AGESMART_EU", "IDENTITY", "KYC"] },
+        "providerName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "providerRefId": { "type": "string", "maxLength": 128 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "ageConfirmed18Plus": { "type": "boolean" },
+        "isDemoSimulated": { "type": "boolean" },
+        "kycDecisionNotes": { "type": "string", "maxLength": 500 },
+        "reviewerEmail": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["NOT_CONFIGURED", "CONFIGURATION_REQUIRED", "PENDING", "COMPLETED", "APPROVED", "FAILED", "REJECTED", "EXPIRED"] },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "verifiedAt": { "type": "string", "maxLength": 64 },
+        "lastCheckedAt": { "type": "string", "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "accountId", "accountCode", "verificationType", "providerName", "ageConfirmed18Plus", "status", "environment", "createdAt", "updatedAt"]
+    },
+    "SiteMetrics": {
+      "title": "SiteMetrics",
+      "description": "Persistent website visitor and total page-view counter totals.",
+      "type": "object",
+      "properties": {
+        "totalVisitors": { "type": "integer" },
+        "totalViews": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["totalVisitors", "totalViews", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authorized operator and administrator profiles."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateOAuth" },
+      "description": "Strictly owner-private user Gmail OAuth access token storage."
+    },
+    "/advertiser_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/AdvertiserAccount" },
+      "description": "Authorized MegaPersonals advertiser accounts."
+    },
+    "/email_connections/{connectionId}": {
+      "schema": { "$ref": "#/entities/EmailConnection" },
+      "description": "Authorized Gmail OAuth connections."
+    },
+    "/advertisements/{adId}": {
+      "schema": { "$ref": "#/entities/Advertisement" },
+      "description": "Advertisement drafts, approval states, and confirmed publish records."
+    },
+    "/advertisement_templates/{templateId}": {
+      "schema": { "$ref": "#/entities/AdvertisementTemplate" },
+      "description": "Reusable advertisement templates."
+    },
+    "/advertisement_locations/{locationId}": {
+      "schema": { "$ref": "#/entities/AdvertisementLocation" },
+      "description": "US state, city, and ZIP targeting campaign records."
+    },
+    "/automation_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/AutomationTask" },
+      "description": "Automation engine task queue and schedules."
+    },
+    "/automation_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AutomationLog" },
+      "description": "Automation engine execution history."
+    },
+    "/integration_credentials/{tokenId}": {
+      "schema": { "$ref": "#/entities/IntegrationCredential" },
+      "description": "Integration health and internal application token hashes."
+    },
+    "/approval_requests/{approvalId}": {
+      "schema": { "$ref": "#/entities/ApprovalRequest" },
+      "description": "Manual administrator approval checkpoints."
+    },
+    "/audit_logs/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable administrator audit trail."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "System activity notifications."
+    },
+    "/verification_records/{verificationId}": {
+      "schema": { "$ref": "#/entities/VerificationRecord" },
+      "description": "Compliant phone, age (18+), AgeSmart.eu, identity, and KYC verification workflow records."
+    },
+    "/site_metrics/{metricId}": {
+      "schema": { "$ref": "#/entities/SiteMetrics" },
+      "description": "Persistent website visitor and view counters."
+    }
+  }
+}
