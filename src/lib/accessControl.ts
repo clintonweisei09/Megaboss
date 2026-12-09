@@ -53,3 +53,39 @@ export function formatUserRoleLabel(role?: string | null, email?: string | null)
   }
   return 'Subscriber';
 }
+
+export function formatFriendlyAppError(
+  err: unknown,
+  isAdmin: boolean,
+  fallback = 'An unexpected error occurred.'
+): string {
+  if (isFirestorePermissionError(err)) {
+    return isAdmin ? ADMIN_RULES_PUBLISH_MESSAGE : ADMIN_ONLY_ERROR_MESSAGE;
+  }
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+      ? err.message
+      : fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        if (
+          parsed.error.includes('Missing or insufficient permissions') ||
+          parsed.error.toLowerCase().includes('permission-denied')
+        ) {
+          return isAdmin ? ADMIN_RULES_PUBLISH_MESSAGE : ADMIN_ONLY_ERROR_MESSAGE;
+        }
+        return parsed.error.trim();
+      }
+    } catch {
+      // Fall through to raw message
+    }
+  }
+  return raw;
+}
+

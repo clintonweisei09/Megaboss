@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDocs,
+  limit,
   query,
   serverTimestamp,
   where,
@@ -9,6 +10,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { ADMIN_ONLY_ERROR_MESSAGE, isAuthorizedAdminEmail } from './accessControl.ts';
+import { isSafeProfilePhotoUrl } from './imageUtils.ts';
 import { SAMPLE_ACCOUNT_RECORDS } from '../data/sampleAccounts.ts';
 
 export const DEMO_ACCOUNT_RECORDS = SAMPLE_ACCOUNT_RECORDS;
@@ -37,7 +39,7 @@ async function getExistingOwnerDocs(
 ): Promise<{ ids: Set<string>; accountCodeToId: Map<string, string> }> {
   try {
     const snap = await getDocs(
-      query(collection(db, collectionName), where('ownerId', '==', ownerId))
+      query(collection(db, collectionName), where('ownerId', '==', ownerId), limit(500))
     );
     const ids = new Set<string>();
     const accountCodeToId = new Map<string, string>();
@@ -64,9 +66,14 @@ export async function seedTenAuthorizedDemoRecords(ownerId: string, actorEmail: 
   const adDocId = (baseId: string) => `${ns}-${baseId}`;
 
   // Batch 1: Prefer existing imported Production accounts (ACTIVE first) as permanent default Demo Sandbox records
-  const ownerAccountsSnap = await getDocs(
-    query(collection(db, 'advertiser_accounts'), where('ownerId', '==', ownerId))
-  );
+  let ownerAccountsSnap;
+  try {
+    ownerAccountsSnap = await getDocs(
+      query(collection(db, 'advertiser_accounts'), where('ownerId', '==', ownerId), limit(500))
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'advertiser_accounts');
+  }
   const existingIds = new Set<string>();
   const existingDemoCodes = new Set<string>();
   const resolvedAccountIdByCode = new Map<string, string>();
@@ -94,30 +101,56 @@ export async function seedTenAuthorizedDemoRecords(ownerId: string, actorEmail: 
   const activeProdDocs = prodDocs.filter((p) => p.data.status === 'ACTIVE');
   const preferredProdDocs = activeProdDocs.length > 0 ? activeProdDocs : prodDocs;
 
-  const batch1 = writeBatch(db);
+  let activeBatch = writeBatch(db);
+  let activeBatchOps = 0;
   let batch1Writes = 0;
+  const flushBatch = async (force = false) => {
+    if (activeBatchOps === 0 || (!force && activeBatchOps < 400)) return;
+    try {
+      await activeBatch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'advertiser_accounts');
+    }
+    activeBatch = writeBatch(db);
+    activeBatchOps = 0;
+  };
 
   if (preferredProdDocs.length > 0) {
-    preferredProdDocs.forEach(({ data }, idx) => {
-      const code = String(data.accountCode || `MP-IMP-${idx + 1}`).slice(0, 40);
-      if (existingDemoCodes.has(code.toLowerCase())) return;
+    for (let idx = 0; idx < preferredProdDocs.length; idx += 1) {
+      const { data } = preferredProdDocs[idx];
+      const rawCode = String(data.accountCode || `MP-IMP-${idx + 1}`)
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '-')
+        .slice(0, 40);
+      const code = rawCode.length >= 3 ? rawCode : `MP-IMP-${idx + 1}`;
+      if (existingDemoCodes.has(code.toLowerCase())) continue;
       existingDemoCodes.add(code.toLowerCase());
       const docRef = doc(collection(db, 'advertiser_accounts'));
       resolvedAccountIdByCode.set(code, docRef.id);
+      const rawName = String(data.advertiserName || code).trim().slice(0, 120);
+      const rawBiz = String(data.businessIdentifier || 'BIZ-NY-101').trim().slice(0, 120);
+      const rawEmail = String(data.email || safeEmail).trim().slice(0, 160);
+      const rawState = String(data.primaryState || 'NY').trim().replace(/[^a-zA-Z]/g, '').slice(0, 2).toUpperCase();
+      const rawCity = String(data.primaryCity || 'New York City').trim().slice(0, 80);
+      const rawZip = String(data.targetZip || '10019').trim().slice(0, 10);
+      const tokenBalance =
+        typeof data.tokenBalance === 'number' && Number.isFinite(data.tokenBalance)
+          ? Math.max(0, Math.min(1000000, Math.round(data.tokenBalance)))
+          : 30;
       const clone: Record<string, unknown> = {
         ownerId,
         accountCode: code,
-        advertiserName: String(data.advertiserName || code).slice(0, 120),
-        businessIdentifier: String(data.businessIdentifier || 'BIZ-NY-101').slice(0, 120),
-        email: String(data.email || safeEmail).slice(0, 160),
+        advertiserName: rawName.length >= 2 ? rawName : code,
+        businessIdentifier: rawBiz.length >= 2 ? rawBiz : 'BIZ-NY-101',
+        email: rawEmail.length >= 5 && rawEmail.includes('@') ? rawEmail : safeEmail,
         status: 'ACTIVE',
         verificationStatus: 'VERIFIED_MANUAL',
         availabilityStatus: 'AVAILABLE',
-        primaryState: String(data.primaryState || 'NY').slice(0, 2).toUpperCase(),
-        primaryCity: String(data.primaryCity || 'New York City').slice(0, 80),
-        targetZip: String(data.targetZip || '10019').slice(0, 10),
+        primaryState: rawState.length === 2 ? rawState : 'NY',
+        primaryCity: rawCity.length >= 2 ? rawCity : 'New York City',
+        targetZip: rawZip.length >= 5 ? rawZip : '10019',
         environment: 'demo_sandbox',
-        tokenBalance: typeof data.tokenBalance === 'number' ? Math.round(data.tokenBalance) : 30,
+        tokenBalance,
         notes: String(data.notes || 'Default Demo Sandbox account synced from active Production directory.').slice(0, 1000),
         lastSyncedAt: nowIso,
         createdAt: serverTimestamp(),
@@ -130,30 +163,41 @@ export async function seedTenAuthorizedDemoRecords(ownerId: string, actorEmail: 
         clone.age = data.age;
       }
       if (typeof data.mobileNumber === 'string' && data.mobileNumber.trim()) {
-        clone.mobileNumber = data.mobileNumber.trim().slice(0, 24);
+        const cleanMobile = data.mobileNumber.replace(/\./g, '-').replace(/\s+/g, ' ').trim().slice(0, 24);
+        if (/^[+0-9()\-\s]{7,24}$/.test(cleanMobile)) {
+          clone.mobileNumber = cleanMobile;
+        }
       }
-      if (typeof data.profilePhotoUrl === 'string' && data.profilePhotoUrl.trim()) {
+      if (typeof data.profilePhotoUrl === 'string' && isSafeProfilePhotoUrl(data.profilePhotoUrl)) {
         clone.profilePhotoUrl = data.profilePhotoUrl.trim();
       }
-      batch1.set(docRef, clone);
+      activeBatch.set(docRef, clone);
+      activeBatchOps += 1;
       batch1Writes += 1;
-    });
+      await flushBatch();
+    }
 
-    legacyDemoStubIds.forEach((stubId) => {
-      batch1.delete(doc(db, 'advertiser_accounts', stubId));
+    // Commit all newly cloned accounts first before deleting legacy stubs
+    await flushBatch(true);
+
+    for (const stubId of legacyDemoStubIds) {
+      activeBatch.delete(doc(db, 'advertiser_accounts', stubId));
+      activeBatchOps += 1;
       batch1Writes += 1;
-    });
+      await flushBatch();
+    }
+    await flushBatch(true);
   } else {
-    DEMO_ACCOUNT_RECORDS.forEach((acc) => {
+    for (const acc of DEMO_ACCOUNT_RECORDS) {
       const docId = accDocId(acc.id);
       if (existingIds.has(docId) || existingDemoCodes.has(acc.accountCode.toLowerCase())) {
         if (!resolvedAccountIdByCode.has(acc.accountCode)) {
           resolvedAccountIdByCode.set(acc.accountCode, docId);
         }
-        return;
+        continue;
       }
       resolvedAccountIdByCode.set(acc.accountCode, docId);
-      batch1.set(doc(db, 'advertiser_accounts', docId), {
+      activeBatch.set(doc(db, 'advertiser_accounts', docId), {
         ownerId,
         accountCode: acc.accountCode,
         advertiserName: acc.advertiserName,
@@ -173,16 +217,11 @@ export async function seedTenAuthorizedDemoRecords(ownerId: string, actorEmail: 
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      activeBatchOps += 1;
       batch1Writes += 1;
-    });
-  }
-
-  if (batch1Writes > 0) {
-    try {
-      await batch1.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'advertiser_accounts');
+      await flushBatch();
     }
+    await flushBatch(true);
   }
 
   const resolveAccountRefId = (accountCode: string, fallbackBaseId: string) =>

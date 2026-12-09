@@ -1,0 +1,318 @@
+{
+  "enforcementMode": "MONITOR",
+  "entries": [],
+  "logs": [
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 192.168.10.1 is revoked in the Proxy / IP allowlist.",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810047216_louzqc",
+      "recordedAt": "2026-12-09T09:54:07.216Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810047216_k0b0bs",
+      "recordedAt": "2026-12-09T09:54:07.216Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810047216_pd1byw",
+      "recordedAt": "2026-12-09T09:54:07.216Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 192.168.10.1 (Test Office Static IP · Proxy #5954).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810047215_2tqorv",
+      "recordedAt": "2026-12-09T09:54:07.215Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 192.168.10.1 is revoked in the Proxy / IP allowlist.",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810020706_hbnumu",
+      "recordedAt": "2026-12-09T09:53:40.706Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810020706_97b5wr",
+      "recordedAt": "2026-12-09T09:53:40.706Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810020706_7lhrzw",
+      "recordedAt": "2026-12-09T09:53:40.706Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 192.168.10.1 (Test Office Static IP · Proxy #5954).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796810020705_enp2t1",
+      "recordedAt": "2026-12-09T09:53:40.705Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 192.168.10.1 is revoked in the Proxy / IP allowlist.",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796809449907_iil8dc",
+      "recordedAt": "2026-12-09T09:44:09.907Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796809449907_jlegmj",
+      "recordedAt": "2026-12-09T09:44:09.907Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796809449906_ykijc8",
+      "recordedAt": "2026-12-09T09:44:09.906Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 192.168.10.1 (Test Office Static IP · Proxy #5954).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796809449905_w2wmn6",
+      "recordedAt": "2026-12-09T09:44:09.905Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 192.168.10.1 is revoked in the Proxy / IP allowlist.",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796808097490_n9pjfa",
+      "recordedAt": "2026-12-09T09:21:37.490Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796808097490_hx5a7a",
+      "recordedAt": "2026-12-09T09:21:37.490Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796808097490_94o6b9",
+      "recordedAt": "2026-12-09T09:21:37.490Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 192.168.10.1 (Test Office Static IP · Proxy #5954).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796808097489_vx3j9a",
+      "recordedAt": "2026-12-09T09:21:37.489Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 192.168.10.1 is revoked in the Proxy / IP allowlist.",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796807838063_cenynd",
+      "recordedAt": "2026-12-09T09:17:18.063Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796807838063_adoxwz",
+      "recordedAt": "2026-12-09T09:17:18.063Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796807838063_o30g51",
+      "recordedAt": "2026-12-09T09:17:18.063Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 192.168.10.1 (Test Office Static IP · Proxy #5954).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796807838062_ivh04z",
+      "recordedAt": "2026-12-09T09:17:18.062Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 192.168.10.1 is revoked in the Proxy / IP allowlist.",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796805840415_st6033",
+      "recordedAt": "2026-12-09T08:44:00.415Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796805840415_hw604k",
+      "recordedAt": "2026-12-09T08:44:00.415Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 192.168.10.1 (Test Office Static IP).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796805840415_kzzbj6",
+      "recordedAt": "2026-12-09T08:44:00.415Z"
+    },
+    {
+      "ipAddress": "192.168.10.1",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 192.168.10.1 (Test Office Static IP · Proxy #5954).",
+      "accountCode": "MP-PROD-201",
+      "id": "iplog_1796805840414_aqrawt",
+      "recordedAt": "2026-12-09T08:44:00.414Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 203.0.113.77 is revoked in the Proxy / IP allowlist.",
+      "id": "iplog_1796804508981_us0kih",
+      "recordedAt": "2026-12-09T08:21:48.981Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 203.0.113.77 (Test Office Static IP).",
+      "id": "iplog_1796804508981_4tjqnk",
+      "recordedAt": "2026-12-09T08:21:48.981Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 203.0.113.77 (Test Office Static IP).",
+      "id": "iplog_1796804508981_ooqnex",
+      "recordedAt": "2026-12-09T08:21:48.981Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 203.0.113.77 (Test Office Static IP).",
+      "id": "iplog_1796804508980_blrfel",
+      "recordedAt": "2026-12-09T08:21:48.980Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_REJECTED",
+      "reason": "IP 203.0.113.77 is revoked in the Proxy / IP allowlist.",
+      "id": "iplog_1796804476954_xm3sz4",
+      "recordedAt": "2026-12-09T08:21:16.954Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_REVOKED",
+      "reason": "Administrator revoked IP authorization for 203.0.113.77 (Test Office Static IP).",
+      "id": "iplog_1796804476954_031khb",
+      "recordedAt": "2026-12-09T08:21:16.954Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "LOGIN_ALLOWED",
+      "reason": "Authorized via allowlist entry 203.0.113.77 (Test Office Static IP).",
+      "id": "iplog_1796804476953_zf53zo",
+      "recordedAt": "2026-12-09T08:21:16.953Z"
+    },
+    {
+      "ipAddress": "203.0.113.77",
+      "ipVersion": "IPv4",
+      "actorEmail": "adminmegaproads@gmail.com",
+      "outcome": "IP_ADDED",
+      "reason": "Registered IPv4 address 203.0.113.77 (Test Office Static IP).",
+      "id": "iplog_1796804476953_tk84la",
+      "recordedAt": "2026-12-09T08:21:16.953Z"
+    }
+  ]
+}

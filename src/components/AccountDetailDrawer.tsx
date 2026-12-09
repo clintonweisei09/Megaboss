@@ -57,6 +57,7 @@ interface AccountDetailDrawerProps {
   onSaveProfileTokenCredential?: (
     payload: Omit<IntegrationCredential, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
   ) => Promise<void>;
+  onCreateStarterAd?: (account: AdvertiserAccount) => Promise<string>;
   onEditAd?: (ad: Advertisement) => void;
   onClose: () => void;
   onSaveUpdates: (id: string, updates: Partial<AdvertiserAccount>) => Promise<void>;
@@ -105,6 +106,7 @@ export function AccountDetailDrawer({
   ephemeralPlaintextToken,
   onProfileTokenGenerated,
   onSaveProfileTokenCredential,
+  onCreateStarterAd,
   onEditAd,
   onClose,
   onSaveUpdates,
@@ -146,6 +148,8 @@ export function AccountDetailDrawer({
   const [saving, setSaving] = useState(false);
   const [generatingToken, setGeneratingToken] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [copiedAdId, setCopiedAdId] = useState<string | null>(null);
+  const [creatingStarterAd, setCreatingStarterAd] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   const stateCities = useMemo(() => getCitiesByState(primaryState), [primaryState]);
@@ -326,7 +330,9 @@ export function AccountDetailDrawer({
       if (notes !== (account.notes || '')) updates.notes = notes;
       if (cleanMobile !== (account.mobileNumber || '')) updates.mobileNumber = cleanMobile;
       if (cleanPhoto !== (account.profilePhotoUrl || '')) updates.profilePhotoUrl = cleanPhoto;
-      if (parsedAge !== undefined) updates.age = parsedAge;
+      if (parsedAge !== undefined && parsedAge !== (account.age ?? null)) {
+        updates.age = parsedAge;
+      }
 
       await onSaveUpdates(account.id, updates);
     } catch (err) {
@@ -352,9 +358,13 @@ export function AccountDetailDrawer({
         tokenPrefix: string;
         tokenHash: string;
         expiresAt: string;
+        expirationType: 'DAYS' | 'CUSTOM_DATE' | 'NEVER_EXPIRES';
+        neverExpires: boolean;
+        validityDays: number | null;
+        rateLimitPerMin: number;
       }>('/api/tokens/generate', {
         method: 'POST',
-        body: JSON.stringify({ ttlDays: 90 }),
+        body: JSON.stringify({ expirationType: 'NEVER_EXPIRES', neverExpires: true }),
       });
 
       if (onSaveProfileTokenCredential) {
@@ -368,6 +378,10 @@ export function AccountDetailDrawer({
           health: 'HEALTHY',
           scopes: ['profile:tokens', 'ad:women_seek_men'],
           expiresAt: generated.expiresAt,
+          expirationType: generated.expirationType,
+          neverExpires: generated.neverExpires,
+          validityDays: generated.validityDays,
+          rateLimitPerMin: generated.rateLimitPerMin,
         });
       }
 
@@ -977,16 +991,42 @@ export function AccountDetailDrawer({
 
           {/* Assigned Advertisements */}
           <div className="space-y-2.5">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Assigned Advertisements ({assignedAds.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Assigned Advertisements ({assignedAds.length})
+              </h3>
+              {!readOnly && onCreateStarterAd && assignedAds.length === 0 && (
+                <button
+                  type="button"
+                  disabled={creatingStarterAd}
+                  onClick={async () => {
+                    setCreatingStarterAd(true);
+                    try {
+                      const newAdId = await onCreateStarterAd(account);
+                      onNotify?.(
+                        'WOMEN SEEK MEN Ad Created',
+                        `Ad ID ${newAdId} automatically attached to ${account.accountCode}.`,
+                        'success'
+                      );
+                    } catch (err) {
+                      onNotify?.('Ad Creation Failed', formatReadableError(err, readOnly), 'error');
+                    } finally {
+                      setCreatingStarterAd(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md bg-rose-600 hover:bg-rose-700 text-white cursor-pointer disabled:opacity-60"
+                >
+                  {creatingStarterAd ? 'Creating Ad...' : "+ Auto-Create 'WOMEN SEEK MEN' Ad"}
+                </button>
+              )}
+            </div>
             {assignedAds.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">No advertisements assigned yet.</p>
             ) : (
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
                 {assignedAds.map((ad) => (
                   <div key={ad.id} className="p-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
+                    <div className="min-w-0 space-y-0.5">
                       <p className={`text-sm truncate ${DISPLAY_COLORS.category}`}>{ad.title}</p>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         <span className={DISPLAY_COLORS.action}>{ad.category}</span> ·{' '}
@@ -994,6 +1034,26 @@ export function AccountDetailDrawer({
                           {ad.targetCity}, {ad.targetState}
                         </span>
                       </p>
+                      <div className="flex items-center gap-1.5 text-[11px] font-mono text-indigo-700 dark:text-indigo-300">
+                        <span>Ad ID: {ad.id}</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(ad.id);
+                              setCopiedAdId(ad.id);
+                              setTimeout(() => setCopiedAdId((prev) => (prev === ad.id ? null : prev)), 1800);
+                            } catch {
+                              // Ignore clipboard errors
+                            }
+                          }}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 text-[10px] font-semibold cursor-pointer"
+                          title="Copy Ad ID"
+                        >
+                          {copiedAdId === ad.id ? <Check className="w-2.5 h-2.5" /> : <Copy className="w-2.5 h-2.5" />}
+                          <span>{copiedAdId === ad.id ? 'Copied' : 'Copy ID'}</span>
+                        </button>
+                      </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <StatusLabel status={ad.status} />

@@ -50,6 +50,108 @@ export interface AdvertiserAccount {
   profilePhotoUrl?: string;
   notes?: string;
   lastSyncedAt?: string;
+  gmailAccountId?: string;
+  gmailProvider?: string;
+  gmailEmail?: string;
+  gmailCredentialId?: string;
+  usMailAccountId?: string;
+  usMailEmail?: string;
+  usMailCredentialId?: string;
+  assignedIpId?: string;
+  assignedIpAddress?: string;
+  proxyReference?: string;
+  ipRestrictionEnabled?: boolean;
+  archived?: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type ManagedRecordStatus = 'ACTIVE' | 'PENDING' | 'INACTIVE';
+
+export interface GmailAccountRecord {
+  id: string;
+  ownerId: string;
+  email: string;
+  provider: string;
+  status: ManagedRecordStatus;
+  oauthConnected: boolean;
+  connectionHealth: 'HEALTHY' | 'TOKEN_EXPIRED' | 'DISCONNECTED' | 'NEEDS_REAUTH';
+  credentialId?: string;
+  linkedMegaAccountId?: string;
+  linkedUsMailId?: string;
+  lastUpdatedAt?: string;
+  notes?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface UsMailAccountRecord {
+  id: string;
+  ownerId: string;
+  email: string;
+  provider: string;
+  status: ManagedRecordStatus;
+  credentialId?: string;
+  linkedGmailId?: string;
+  linkedMegaAccountId?: string;
+  assignedIpId?: string;
+  lastUpdatedAt?: string;
+  notes?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AuthorizedIpRecord {
+  id: string;
+  ownerId: string;
+  ipAddress: string;
+  ipVersion: 'IPv4' | 'IPv6';
+  proxyLabel: string;
+  proxyReference?: string;
+  associatedAccountId?: string;
+  associatedAccountLabel?: string;
+  associatedGmailId?: string;
+  associatedGmailEmail?: string;
+  connectionStatus?: 'ONLINE' | 'OFFLINE' | 'DEGRADED' | 'UNKNOWN';
+  status: 'ACTIVE' | 'REVOKED' | 'BLOCKED';
+  enforceLoginRestriction: boolean;
+  lastConnectionAt?: string;
+  lastConnectionStatus?: 'ALLOWED' | 'REJECTED' | 'NEVER';
+  notes?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface IpAccessLogRecord {
+  id: string;
+  ownerId: string;
+  ipAddress: string;
+  ipVersion: 'IPv4' | 'IPv6' | 'UNKNOWN';
+  actorEmail: string;
+  outcome:
+    | 'LOGIN_ALLOWED'
+    | 'LOGIN_REJECTED'
+    | 'RESOURCE_ALLOWED'
+    | 'RESOURCE_BLOCKED'
+    | 'IP_ADDED'
+    | 'IP_REVOKED'
+    | 'IP_UPDATED';
+  reason: string;
+  accountCode?: string;
+  createdAt?: unknown;
+  recordedAt?: string;
+}
+
+export interface EncryptedCredentialRecord {
+  id: string;
+  ownerId: string;
+  credentialType: 'GMAIL' | 'US_MAIL' | 'MEGA';
+  accountLabel: string;
+  ciphertext: string;
+  iv: string;
+  authTag: string;
+  algorithm: 'aes-256-gcm';
+  keyVersion: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -191,6 +293,63 @@ export interface AutomationLog {
   createdAt?: unknown;
 }
 
+export type AutomationWorkflowPlatform = 'GMAIL' | 'MEGAPERSONALS';
+
+export type AutomationWorkflowStatus =
+  | 'IDLE'
+  | 'RUNNING'
+  | 'PAUSED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'MANUAL_ACTION_REQUIRED';
+
+export type AutomationWorkflowTrigger = 'MANUAL' | 'OAUTH_CALLBACK' | 'SCHEDULED';
+
+export interface AutomationWorkflow {
+  id: string;
+  ownerId: string;
+  workflowName: string;
+  accountRef: string;
+  accountId?: string;
+  gmailAccountId?: string;
+  gmailEmail?: string;
+  platform: AutomationWorkflowPlatform;
+  trigger: AutomationWorkflowTrigger;
+  status: AutomationWorkflowStatus;
+  progressPercent: number;
+  setupStage?: string;
+  startedAt?: string;
+  completedAt?: string;
+  lastActivityAt?: string;
+  executionResult?: string;
+  lastError?: string;
+  manualCompleted?: boolean;
+  oauthConnected?: boolean;
+  environment: EnvironmentMode;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AutomationExecution {
+  id: string;
+  ownerId: string;
+  workflowId: string;
+  workflowName: string;
+  accountRef: string;
+  platform: AutomationWorkflowPlatform;
+  trigger: AutomationWorkflowTrigger;
+  status: AutomationWorkflowStatus;
+  summary: string;
+  errorMessage?: string;
+  actorEmail?: string;
+  startedAt: string;
+  completedAt?: string;
+  environment?: EnvironmentMode;
+  createdAt?: unknown;
+}
+
+export type TokenExpirationType = 'DAYS' | 'CUSTOM_DATE' | 'NEVER_EXPIRES';
+
 export interface IntegrationCredential {
   id: string;
   ownerId: string;
@@ -203,8 +362,43 @@ export interface IntegrationCredential {
   health: 'HEALTHY' | 'DEGRADED' | 'REVOKED';
   scopes: string[];
   expiresAt: string;
+  expirationType?: TokenExpirationType;
+  neverExpires?: boolean;
+  validityDays?: number | null;
+  rateLimitPerMin?: number;
+  revokedAt?: string;
+  revocationReason?: string;
+  lastUsedAt?: string;
+  usageCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface TokenRevocationRecord {
+  id: string;
+  ownerId: string;
+  tokenId: string;
+  tokenLabel: string;
+  tokenPrefix: string;
+  revokedByEmail: string;
+  reason: string;
+  revokedAt: string;
+  createdAt?: unknown;
+}
+
+export interface TokenUsageLogRecord {
+  id: string;
+  ownerId: string;
+  tokenId: string;
+  tokenLabel: string;
+  action: string;
+  outcome: 'ALLOWED' | 'REJECTED' | 'RATE_LIMITED' | 'REVOKED' | 'EXPIRED';
+  actorEmail: string;
+  scopeChecked?: string;
+  clientIp?: string;
+  details?: string;
+  recordedAt: string;
+  createdAt?: unknown;
 }
 
 export interface ApprovalRequest {
@@ -334,6 +528,15 @@ export interface VerificationProvidersResponse {
 }
 
 export type NavSection =
+  | 'dashboard'
+  | 'gmail'
+  | 'mega'
+  | 'automation_dashboard'
+  | 'tokens'
+  | 'settings'
+  | 'logs'
+  | 'proxy_ip'
+  | 'help'
   | 'accounts'
   | 'verifications'
   | 'integrations'
@@ -342,11 +545,7 @@ export type NavSection =
   | 'campaigns'
   | 'locations'
   | 'automation'
-  | 'tokens'
-  | 'logs'
-  | 'reports'
-  | 'backend_db'
-  | 'settings';
+  | 'reports';
 
 export interface SiteMetrics {
   totalVisitors: number;

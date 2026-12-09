@@ -22,6 +22,8 @@ import {
   Copy,
   Check,
   ExternalLink,
+  Archive,
+  ArchiveRestore,
 } from 'lucide-react';
 import { CategoryHomepage } from './CategoryHomepage.tsx';
 import { StatusLabel } from './StatusLabel.tsx';
@@ -84,9 +86,13 @@ interface AccountsViewProps {
   onSaveProfileTokenCredential: (
     payload: Omit<IntegrationCredential, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
   ) => Promise<void>;
+  ephemeralProfileTokens?: Record<string, string>;
+  onRegisterEphemeralToken?: (accountId: string, plaintext: string) => void;
   onEditAd?: (ad: Advertisement) => void;
   onCopyFirestoreRules?: () => Promise<void> | void;
   firebaseRulesUrl?: string;
+  initialInspectAccountId?: string | null;
+  onConsumeInitialInspectAccount?: () => void;
   onNotify: (title: string, description: string, type: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
@@ -103,13 +109,18 @@ export function AccountsView({
   onReplaceDemoWithProduction,
   onAutoPostAd,
   onSaveProfileTokenCredential,
+  ephemeralProfileTokens: externalEphemeralTokens,
+  onRegisterEphemeralToken,
   onEditAd,
   onCopyFirestoreRules,
   firebaseRulesUrl,
+  initialInspectAccountId,
+  onConsumeInitialInspectAccount,
   onNotify,
 }: AccountsViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [archiveFilter, setArchiveFilter] = useState<'active' | 'archived' | 'all'>('active');
   const [sortField, setSortField] = useState<'accountCode' | 'advertiserName' | 'status'>('accountCode');
   const [sortAsc, setSortAsc] = useState(true);
 
@@ -128,7 +139,12 @@ export function AccountsView({
   const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null);
 
   // In-memory only (never persisted): one-time plaintext token copies keyed by accountId
-  const [ephemeralProfileTokens, setEphemeralProfileTokens] = useState<Record<string, string>>({});
+  const [localEphemeralProfileTokens, setLocalEphemeralProfileTokens] = useState<Record<string, string>>({});
+  const ephemeralProfileTokens = externalEphemeralTokens ?? localEphemeralProfileTokens;
+  const registerEphemeralToken = (accountId: string, plaintext: string) => {
+    setLocalEphemeralProfileTokens((prev) => ({ ...prev, [accountId]: plaintext }));
+    onRegisterEphemeralToken?.(accountId, plaintext);
+  };
 
   // Add Account Modal
   const [addOpen, setAddOpen] = useState(false);
@@ -165,7 +181,7 @@ export function AccountsView({
   const [csvValidationSource, setCsvValidationSource] = useState<'server' | 'local' | null>(null);
   const [csvFillDefaults, setCsvFillDefaults] = useState(true);
   const [csvSkipDuplicates, setCsvSkipDuplicates] = useState(true);
-  const [csvAutoPostAds, setCsvAutoPostAds] = useState(false);
+  const [csvAutoPostAds, setCsvAutoPostAds] = useState(true);
   const [csvDefaultEnv, setCsvDefaultEnv] = useState<CsvImportTargetEnv>('both');
   const [csvDefaultActive, setCsvDefaultActive] = useState(true);
   const [csvReplaceDemoSandbox, setCsvReplaceDemoSandbox] = useState(true);
@@ -260,16 +276,30 @@ export function AccountsView({
     [envScopedAccounts]
   );
 
+  useEffect(() => {
+    if (!initialInspectAccountId) return;
+    const match = accounts.find((a) => a.id === initialInspectAccountId);
+    if (match) {
+      setSelectedAccount(match);
+      onConsumeInitialInspectAccount?.();
+    }
+  }, [initialInspectAccountId, accounts, onConsumeInitialInspectAccount]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return envScopedAccounts
       .filter((a) => {
+        if (archiveFilter === 'active' && a.archived) return false;
+        if (archiveFilter === 'archived' && !a.archived) return false;
         if (statusFilter !== 'ALL' && a.status !== statusFilter) return false;
         if (!q) return true;
         return (
           a.accountCode.toLowerCase().includes(q) ||
           a.advertiserName.toLowerCase().includes(q) ||
           a.email.toLowerCase().includes(q) ||
+          (a.gmailEmail || '').toLowerCase().includes(q) ||
+          (a.usMailEmail || '').toLowerCase().includes(q) ||
+          (a.assignedIpAddress || '').toLowerCase().includes(q) ||
           (a.mobileNumber || '').toLowerCase().includes(q) ||
           a.primaryCity.toLowerCase().includes(q) ||
           a.primaryState.toLowerCase().includes(q)
@@ -280,7 +310,7 @@ export function AccountsView({
         const bv = String(b[sortField] || '');
         return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
       });
-  }, [envScopedAccounts, search, statusFilter, sortField, sortAsc]);
+  }, [envScopedAccounts, archiveFilter, search, statusFilter, sortField, sortAsc]);
 
   const effectiveSelectedIds = useMemo(() => {
     const existingIds = new Set(accounts.map((a) => a.id));
@@ -525,9 +555,13 @@ export function AccountsView({
         tokenPrefix: string;
         tokenHash: string;
         expiresAt: string;
+        expirationType: 'DAYS' | 'CUSTOM_DATE' | 'NEVER_EXPIRES';
+        neverExpires: boolean;
+        validityDays: number | null;
+        rateLimitPerMin: number;
       }>('/api/tokens/generate', {
         method: 'POST',
-        body: JSON.stringify({ ttlDays: 90 }),
+        body: JSON.stringify({ expirationType: 'NEVER_EXPIRES', neverExpires: true }),
       });
     } catch {
       return null;
@@ -546,7 +580,7 @@ export function AccountsView({
         : getVariedStarterTokenBalance(cleanCode);
       const generatedToken = await generateTokenSafely();
 
-      const cleanMobile = mobileNumber.trim();
+      const cleanMobile = mobileNumber.replace(/\./g, '-').replace(/\s+/g, ' ').trim();
       if (cleanMobile !== '' && !/^[+0-9()\-\s]{7,24}$/.test(cleanMobile)) {
         throw new Error('Phone number must be 7-24 characters using digits, spaces, +, -, or parentheses.');
       }
@@ -582,36 +616,47 @@ export function AccountsView({
 
       const newAccountId = await onCreateAccount(accountPayload);
 
+      const warnings: string[] = [];
+
       if (generatedToken) {
-        await onSaveProfileTokenCredential({
-          label: `${cleanCode} Profile Token`,
-          tokenKind: 'INTERNAL_APP_TOKEN',
-          provider: 'MEGAMANAGER_INTERNAL',
-          tokenPrefix: generatedToken.tokenPrefix,
-          tokenHash: generatedToken.tokenHash,
-          status: 'ACTIVE',
-          health: 'HEALTHY',
-          scopes: ['profile:tokens', 'ad:women_seek_men'],
-          expiresAt: generatedToken.expiresAt,
-        });
-        setEphemeralProfileTokens((prev) => ({
-          ...prev,
-          [newAccountId]: generatedToken.plaintextTokenOnce,
-        }));
+        try {
+          await onSaveProfileTokenCredential({
+            label: `${cleanCode} Profile Token`,
+            tokenKind: 'INTERNAL_APP_TOKEN',
+            provider: 'MEGAMANAGER_INTERNAL',
+            tokenPrefix: generatedToken.tokenPrefix,
+            tokenHash: generatedToken.tokenHash,
+            status: 'ACTIVE',
+            health: 'HEALTHY',
+            scopes: ['profile:tokens', 'ad:women_seek_men'],
+            expiresAt: generatedToken.expiresAt,
+            expirationType: generatedToken.expirationType,
+            neverExpires: generatedToken.neverExpires,
+            validityDays: generatedToken.validityDays,
+            rateLimitPerMin: generatedToken.rateLimitPerMin,
+          });
+          registerEphemeralToken(newAccountId, generatedToken.plaintextTokenOnce);
+        } catch {
+          warnings.push('token log skipped');
+        }
       }
 
       if (autoPostWomenSeekMen) {
-        await onAutoPostAd(
-          buildStarterWomenSeekMenAd({
-            accountId: newAccountId,
-            accountCode: cleanCode,
-            advertiserName: cleanName,
-            primaryCity,
-            primaryState,
-            targetZip,
-            environment,
-          })
-        );
+        try {
+          await onAutoPostAd(
+            buildStarterWomenSeekMenAd({
+              accountId: newAccountId,
+              accountCode: cleanCode,
+              advertiserName: cleanName,
+              primaryCity,
+              primaryState,
+              targetZip,
+              environment,
+            })
+          );
+        } catch {
+          warnings.push('starter ad skipped');
+        }
       }
 
       const openedAccount: AdvertiserAccount = {
@@ -635,14 +680,22 @@ export function AccountsView({
       setNotes('');
 
       onNotify(
-        autoPostWomenSeekMen ? 'Account Created & Ad Auto-Posted' : 'Account Added',
-        autoPostWomenSeekMen
+        autoPostWomenSeekMen && !warnings.includes('starter ad skipped')
+          ? 'Account Created & Ad Auto-Posted'
+          : 'Account Added',
+        warnings.length > 0
+          ? `Account ${cleanCode} saved (${cleanBalance} tokens); optional ${warnings.join(' and ')}.`
+          : autoPostWomenSeekMen
           ? `Account ${cleanCode} created (${cleanBalance} tokens) and starter "WOMEN SEEK MEN" ad posted automatically for manual editing.`
           : `Authorized advertiser account ${cleanCode} saved (${cleanBalance} tokens).`,
-        'success'
+        warnings.length > 0 ? 'warning' : 'success'
       );
     } catch (err) {
-      onNotify('Failed to Add Account', err instanceof Error ? err.message : 'Unknown error', 'error');
+      onNotify(
+        isFirestorePermissionError(err) ? 'Firestore Rules Update Needed' : 'Failed to Add Account',
+        parseFriendlyError(err, 'Unable to add account.'),
+        'error'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -1078,11 +1131,12 @@ export function AccountsView({
               health: 'HEALTHY',
               scopes: ['profile:tokens', 'ad:women_seek_men'],
               expiresAt: generatedToken.expiresAt,
+              expirationType: generatedToken.expirationType,
+              neverExpires: generatedToken.neverExpires,
+              validityDays: generatedToken.validityDays,
+              rateLimitPerMin: generatedToken.rateLimitPerMin,
             });
-            setEphemeralProfileTokens((prev) => ({
-              ...prev,
-              [newAccountId]: generatedToken.plaintextTokenOnce,
-            }));
+            registerEphemeralToken(newAccountId, generatedToken.plaintextTokenOnce);
           } catch (tokErr) {
             postCreateWarnings.push(
               `${row.accountCode} (${envTag}): account saved, token log skipped (${
@@ -1416,6 +1470,17 @@ export function AccountsView({
             <option value="DISABLED">DISABLED</option>
             <option value="FAILED">FAILED</option>
           </select>
+
+          <select
+            value={archiveFilter}
+            onChange={(e) => setArchiveFilter(e.target.value as 'active' | 'archived' | 'all')}
+            className="px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-slate-100 transition-colors duration-150"
+            aria-label="Filter archived accounts"
+          >
+            <option value="active">Active Directory</option>
+            <option value="archived">Archived Only</option>
+            <option value="all">Include Archived</option>
+          </select>
         </div>
 
         <p className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -1681,16 +1746,38 @@ export function AccountsView({
                         {acc.primaryCity}, {acc.primaryState} · <span className="font-mono">{acc.targetZip}</span>
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
-                        <TokensBadge
-                          balance={resolvedTokens}
-                          size="sm"
-                          onClick={() => setSelectedAccount(acc)}
-                          title={
-                            acc.profileTokenPrefix
-                              ? `Token prefix ${acc.profileTokenPrefix}... — click to open profile`
-                              : 'Click to open profile tokens'
-                          }
-                        />
+                        <div className="space-y-1">
+                          <TokensBadge
+                            balance={resolvedTokens}
+                            size="sm"
+                            onClick={() => setSelectedAccount(acc)}
+                            title={
+                              acc.profileTokenPrefix
+                                ? `Token prefix ${acc.profileTokenPrefix}... — click to open profile`
+                                : 'Click to open profile tokens'
+                            }
+                          />
+                          {acc.profileTokenPrefix && (
+                            <span className="block font-mono text-[10px] text-amber-700 dark:text-amber-400">
+                              Tok: {acc.profileTokenPrefix}…
+                            </span>
+                          )}
+                          {(() => {
+                            const ad =
+                              advertisements.find(
+                                (item) => item.accountId === acc.id && item.category === 'WOMEN SEEK MEN'
+                              ) || advertisements.find((item) => item.accountId === acc.id);
+                            if (!ad) return null;
+                            return (
+                              <span
+                                className="block font-mono text-[10px] text-indigo-700 dark:text-indigo-400"
+                                title={`${ad.category} · ${ad.title}`}
+                              >
+                                Ad: {ad.id.slice(0, 10)}…
+                              </span>
+                            );
+                          })()}
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <StatusLabel status={acc.status} />
@@ -1708,6 +1795,28 @@ export function AccountsView({
                             {canEdit ? <Edit3 className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                             <span>{canEdit ? 'Edit' : 'View'}</span>
                           </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await onUpdateAccount(acc.id, { archived: !acc.archived });
+                                  onNotify(
+                                    acc.archived ? 'Account Restored' : 'Account Archived',
+                                    `${acc.accountCode} ${acc.archived ? 'restored to active list' : 'moved to archive'}.`,
+                                    'info'
+                                  );
+                                } catch (err) {
+                                  onNotify('Archive Failed', parseFriendlyError(err, 'Unable to update archive state.'), 'error');
+                                }
+                              }}
+                              title={acc.archived ? 'Restore from archive' : 'Archive account'}
+                              className="p-1.5 rounded-md text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 cursor-pointer"
+                              aria-label={acc.archived ? `Restore ${acc.accountCode}` : `Archive ${acc.accountCode}`}
+                            >
+                              {acc.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
+                            </button>
+                          )}
                           {canEdit && (
                             <button
                               type="button"
@@ -2592,12 +2701,25 @@ export function AccountsView({
           liveSelectedAccount ? ephemeralProfileTokens[liveSelectedAccount.id] : undefined
         }
         onProfileTokenGenerated={(acctId, plaintext, prefix) => {
-          setEphemeralProfileTokens((prev) => ({ ...prev, [acctId]: plaintext }));
+          registerEphemeralToken(acctId, plaintext);
           setSelectedAccount((prev) =>
             prev && prev.id === acctId ? { ...prev, profileTokenPrefix: prefix } : prev
           );
         }}
         onSaveProfileTokenCredential={onSaveProfileTokenCredential}
+        onCreateStarterAd={(acct) =>
+          onAutoPostAd(
+            buildStarterWomenSeekMenAd({
+              accountId: acct.id,
+              accountCode: acct.accountCode,
+              advertiserName: acct.advertiserName,
+              primaryCity: acct.primaryCity,
+              primaryState: acct.primaryState,
+              targetZip: acct.targetZip,
+              environment: acct.environment,
+            })
+          )
+        }
         onEditAd={onEditAd}
         onClose={() => setSelectedAccount(null)}
         onSaveUpdates={async (id, updates) => {

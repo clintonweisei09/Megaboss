@@ -25,13 +25,13 @@
   }
 }
 
-/* Restrained architectural gradient surfaces (light & dark paired) */
+/* AccountPro / MegaManager Architectural Surfaces */
 .bg-workspace-canvas {
-  background-color: #f8fafc;
+  background-color: #f3f6fb;
   background-image:
-    radial-gradient(960px 420px at 16% -8%, rgba(59, 130, 246, 0.065), transparent 62%),
-    radial-gradient(760px 380px at 92% 4%, rgba(14, 165, 233, 0.05), transparent 60%),
-    linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+    radial-gradient(960px 420px at 14% -6%, rgba(37, 99, 235, 0.055), transparent 62%),
+    radial-gradient(760px 380px at 92% 4%, rgba(16, 185, 129, 0.04), transparent 60%),
+    linear-gradient(180deg, #f5f7fc 0%, #eef2f8 100%);
 }
 
 .dark .bg-workspace-canvas {
@@ -43,11 +43,11 @@
 }
 
 .bg-auth-canvas {
-  background-color: #f8fafc;
+  background-color: #f3f6fb;
   background-image:
-    radial-gradient(820px 520px at 12% 18%, rgba(59, 130, 246, 0.08), transparent 64%),
-    radial-gradient(640px 480px at 88% 85%, rgba(220, 38, 38, 0.045), transparent 60%),
-    linear-gradient(135deg, #f8fafc 0%, #f1f5f9 55%, #eef2f7 100%);
+    radial-gradient(820px 520px at 12% 18%, rgba(37, 99, 235, 0.09), transparent 64%),
+    radial-gradient(640px 480px at 88% 85%, rgba(225, 29, 72, 0.055), transparent 60%),
+    linear-gradient(135deg, #f8fafc 0%, #eef2f8 55%, #e8eef7 100%);
 }
 
 .dark .bg-auth-canvas {
@@ -58,12 +58,34 @@
     linear-gradient(135deg, #020617 0%, #070f23 55%, #020617 100%);
 }
 
-.bg-sidebar-surface {
-  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 68%, #f1f5f9 100%);
+/* Dark Navy Left Sidebar */
+.bg-navy-sidebar {
+  background: linear-gradient(180deg, #0c214a 0%, #081736 52%, #050e23 100%);
 }
 
-.dark .bg-sidebar-surface {
-  background: linear-gradient(180deg, #0f172a 0%, #0c1427 68%, #091020 100%);
+.bg-sidebar-promo {
+  background: linear-gradient(160deg, rgba(23, 52, 110, 0.72) 0%, rgba(10, 26, 58, 0.92) 100%);
+}
+
+/* Vibrant Dashboard Summary Cards */
+.bg-card-gmail {
+  background: linear-gradient(135deg, #2d8cff 0%, #1361e5 100%);
+}
+
+.bg-card-mega {
+  background: linear-gradient(135deg, #ff4664 0%, #df1d42 100%);
+}
+
+.bg-card-usmail {
+  background: linear-gradient(135deg, #21d074 0%, #0ea454 100%);
+}
+
+.bg-card-ip {
+  background: linear-gradient(135deg, #a855f7 0%, #6d28d9 100%);
+}
+
+.bg-table-navy {
+  background: linear-gradient(90deg, #091d42 0%, #0d2757 100%);
 }
 
 .bg-hero-surface {
@@ -88,7 +110,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Smooth subtle scrollbars */
 * {
   scrollbar-width: thin;
   scrollbar-color: rgba(148, 163, 184, 0.4) transparent;

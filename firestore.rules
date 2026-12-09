@@ -17,7 +17,12 @@ service cloud.firestore {
     }
 
     function isAuthorizedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'adminmegaproads@gmail.com';
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        (
+          request.auth.token.email == 'adminmegaproads@gmail.com' ||
+          request.auth.token.email.lower() == 'adminmegaproads@gmail.com'
+        );
     }
 
     function isSuperAdmin() {
@@ -79,7 +84,11 @@ service cloud.firestore {
           'status', 'verificationStatus', 'availabilityStatus',
           'primaryState', 'primaryCity', 'targetZip', 'environment',
           'tokenBalance', 'profileTokenPrefix', 'age', 'mobileNumber', 'profilePhotoUrl',
-          'notes', 'lastSyncedAt', 'createdAt', 'updatedAt'
+          'notes', 'lastSyncedAt',
+          'gmailAccountId', 'gmailProvider', 'gmailEmail', 'gmailCredentialId',
+          'usMailAccountId', 'usMailEmail', 'usMailCredentialId',
+          'assignedIpId', 'assignedIpAddress', 'proxyReference', 'ipRestrictionEnabled', 'archived',
+          'createdAt', 'updatedAt'
         ]) &&
         data.ownerId is string && isValidId(data.ownerId) &&
         data.accountCode is string && data.accountCode.size() >= 3 && data.accountCode.size() <= 40 && data.accountCode.matches('^[a-zA-Z0-9_\\-]+$') &&
@@ -106,12 +115,27 @@ service cloud.firestore {
           data.profilePhotoUrl.size() <= 200000 &&
           (
             data.profilePhotoUrl == '' ||
-            data.profilePhotoUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$') ||
-            data.profilePhotoUrl.matches('^https://.*$')
+            (data.profilePhotoUrl.size() >= 23 && data.profilePhotoUrl[0:23] == 'data:image/jpeg;base64,') ||
+            (data.profilePhotoUrl.size() >= 22 && data.profilePhotoUrl[0:22] == 'data:image/jpg;base64,') ||
+            (data.profilePhotoUrl.size() >= 22 && data.profilePhotoUrl[0:22] == 'data:image/png;base64,') ||
+            (data.profilePhotoUrl.size() >= 23 && data.profilePhotoUrl[0:23] == 'data:image/webp;base64,') ||
+            (data.profilePhotoUrl.size() >= 8 && data.profilePhotoUrl[0:8] == 'https://')
           )
         )) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
         (!('lastSyncedAt' in data) || (data.lastSyncedAt is string && data.lastSyncedAt.size() <= 64)) &&
+        (!('gmailAccountId' in data) || (data.gmailAccountId is string && data.gmailAccountId.size() <= 128)) &&
+        (!('gmailProvider' in data) || (data.gmailProvider is string && data.gmailProvider.size() <= 80)) &&
+        (!('gmailEmail' in data) || (data.gmailEmail is string && data.gmailEmail.size() <= 160)) &&
+        (!('gmailCredentialId' in data) || (data.gmailCredentialId is string && data.gmailCredentialId.size() <= 128)) &&
+        (!('usMailAccountId' in data) || (data.usMailAccountId is string && data.usMailAccountId.size() <= 128)) &&
+        (!('usMailEmail' in data) || (data.usMailEmail is string && data.usMailEmail.size() <= 160)) &&
+        (!('usMailCredentialId' in data) || (data.usMailCredentialId is string && data.usMailCredentialId.size() <= 128)) &&
+        (!('assignedIpId' in data) || (data.assignedIpId is string && data.assignedIpId.size() <= 128)) &&
+        (!('assignedIpAddress' in data) || (data.assignedIpAddress is string && data.assignedIpAddress.size() <= 64)) &&
+        (!('proxyReference' in data) || (data.proxyReference is string && data.proxyReference.size() <= 60)) &&
+        (!('ipRestrictionEnabled' in data) || data.ipRestrictionEnabled is bool) &&
+        (!('archived' in data) || data.archived is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -232,7 +256,13 @@ service cloud.firestore {
 
     function isValidCredential(data) {
       return data.keys().hasAll(['ownerId', 'label', 'tokenKind', 'provider', 'tokenPrefix', 'tokenHash', 'status', 'health', 'scopes', 'expiresAt', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'label', 'tokenKind', 'provider', 'tokenPrefix', 'tokenHash', 'status', 'health', 'scopes', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId', 'label', 'tokenKind', 'provider', 'tokenPrefix', 'tokenHash',
+          'status', 'health', 'scopes', 'expiresAt',
+          'expirationType', 'neverExpires', 'validityDays', 'rateLimitPerMin',
+          'revokedAt', 'revocationReason', 'lastUsedAt', 'usageCount',
+          'createdAt', 'updatedAt'
+        ]) &&
         data.ownerId is string && isValidId(data.ownerId) &&
         data.label is string && data.label.size() >= 2 && data.label.size() <= 100 &&
         data.tokenKind in ['OFFICIAL_API_CREDENTIAL', 'INTERNAL_APP_TOKEN'] &&
@@ -244,6 +274,14 @@ service cloud.firestore {
         data.scopes is list && data.scopes.size() <= 10 &&
         (data.scopes.size() == 0 || (data.scopes[0] is string && data.scopes[0].size() <= 120)) &&
         data.expiresAt is string && data.expiresAt.size() >= 4 && data.expiresAt.size() <= 64 &&
+        (!('expirationType' in data) || (data.expirationType in ['DAYS', 'CUSTOM_DATE', 'NEVER_EXPIRES'])) &&
+        (!('neverExpires' in data) || data.neverExpires is bool) &&
+        (!('validityDays' in data) || data.validityDays == null || (data.validityDays is int && data.validityDays >= 1 && data.validityDays <= 3650)) &&
+        (!('rateLimitPerMin' in data) || (data.rateLimitPerMin is int && data.rateLimitPerMin >= 1 && data.rateLimitPerMin <= 10000)) &&
+        (!('revokedAt' in data) || (data.revokedAt is string && data.revokedAt.size() <= 64)) &&
+        (!('revocationReason' in data) || (data.revocationReason is string && data.revocationReason.size() <= 300)) &&
+        (!('lastUsedAt' in data) || (data.lastUsedAt is string && data.lastUsedAt.size() <= 64)) &&
+        (!('usageCount' in data) || (data.usageCount is int && data.usageCount >= 0 && data.usageCount <= 100000000)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -329,6 +367,220 @@ service cloud.firestore {
         data.totalViews is int && data.totalViews >= 0 && data.totalViews <= 1000000000 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidGmailAccount(data) {
+      return data.keys().hasAll([
+          'ownerId', 'email', 'provider', 'status', 'oauthConnected', 'connectionHealth',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'email', 'provider', 'status', 'oauthConnected', 'connectionHealth',
+          'credentialId', 'linkedMegaAccountId', 'linkedUsMailId', 'lastUpdatedAt', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.provider is string && data.provider.size() >= 2 && data.provider.size() <= 80 &&
+        data.status in ['ACTIVE', 'PENDING', 'INACTIVE'] &&
+        data.oauthConnected is bool &&
+        data.connectionHealth in ['HEALTHY', 'TOKEN_EXPIRED', 'DISCONNECTED', 'NEEDS_REAUTH'] &&
+        (!('credentialId' in data) || (data.credentialId is string && data.credentialId.size() <= 128)) &&
+        (!('linkedMegaAccountId' in data) || (data.linkedMegaAccountId is string && data.linkedMegaAccountId.size() <= 128)) &&
+        (!('linkedUsMailId' in data) || (data.linkedUsMailId is string && data.linkedUsMailId.size() <= 128)) &&
+        (!('lastUpdatedAt' in data) || (data.lastUpdatedAt is string && data.lastUpdatedAt.size() <= 64)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUsMailAccount(data) {
+      return data.keys().hasAll(['ownerId', 'email', 'provider', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId', 'email', 'provider', 'status', 'credentialId', 'linkedGmailId',
+          'linkedMegaAccountId', 'assignedIpId', 'lastUpdatedAt', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.provider is string && data.provider.size() >= 2 && data.provider.size() <= 80 &&
+        data.status in ['ACTIVE', 'PENDING', 'INACTIVE'] &&
+        (!('credentialId' in data) || (data.credentialId is string && data.credentialId.size() <= 128)) &&
+        (!('linkedGmailId' in data) || (data.linkedGmailId is string && data.linkedGmailId.size() <= 128)) &&
+        (!('linkedMegaAccountId' in data) || (data.linkedMegaAccountId is string && data.linkedMegaAccountId.size() <= 128)) &&
+        (!('assignedIpId' in data) || (data.assignedIpId is string && data.assignedIpId.size() <= 128)) &&
+        (!('lastUpdatedAt' in data) || (data.lastUpdatedAt is string && data.lastUpdatedAt.size() <= 64)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuthorizedIp(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ipAddress', 'ipVersion', 'proxyLabel', 'status',
+          'enforceLoginRestriction', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'ipAddress', 'ipVersion', 'proxyLabel', 'proxyReference',
+          'associatedAccountId', 'associatedAccountLabel',
+          'associatedGmailId', 'associatedGmailEmail', 'connectionStatus',
+          'status', 'enforceLoginRestriction',
+          'lastConnectionAt', 'lastConnectionStatus', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ipAddress is string && data.ipAddress.size() >= 3 && data.ipAddress.size() <= 64 &&
+        data.ipVersion in ['IPv4', 'IPv6'] &&
+        data.proxyLabel is string && data.proxyLabel.size() >= 1 && data.proxyLabel.size() <= 80 &&
+        (!('proxyReference' in data) || (data.proxyReference is string && data.proxyReference.size() <= 60)) &&
+        (!('associatedAccountId' in data) || (data.associatedAccountId is string && data.associatedAccountId.size() <= 128)) &&
+        (!('associatedAccountLabel' in data) || (data.associatedAccountLabel is string && data.associatedAccountLabel.size() <= 120)) &&
+        (!('associatedGmailId' in data) || (data.associatedGmailId is string && data.associatedGmailId.size() <= 128)) &&
+        (!('associatedGmailEmail' in data) || (data.associatedGmailEmail is string && data.associatedGmailEmail.size() <= 160)) &&
+        (!('connectionStatus' in data) || (data.connectionStatus in ['ONLINE', 'OFFLINE', 'DEGRADED', 'UNKNOWN'])) &&
+        data.status in ['ACTIVE', 'REVOKED', 'BLOCKED'] &&
+        data.enforceLoginRestriction is bool &&
+        (!('lastConnectionAt' in data) || (data.lastConnectionAt is string && data.lastConnectionAt.size() <= 64)) &&
+        (!('lastConnectionStatus' in data) || (data.lastConnectionStatus in ['ALLOWED', 'REJECTED', 'NEVER'])) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIpAccessLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ipAddress', 'ipVersion', 'actorEmail', 'outcome', 'reason', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'ipAddress', 'ipVersion', 'actorEmail', 'outcome', 'reason',
+          'accountCode', 'recordedAt', 'createdAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.ipAddress is string && data.ipAddress.size() >= 3 && data.ipAddress.size() <= 64 &&
+        data.ipVersion in ['IPv4', 'IPv6', 'UNKNOWN'] &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160 &&
+        data.outcome in ['LOGIN_ALLOWED', 'LOGIN_REJECTED', 'RESOURCE_ALLOWED', 'RESOURCE_BLOCKED', 'IP_ADDED', 'IP_REVOKED', 'IP_UPDATED'] &&
+        data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 300 &&
+        (!('accountCode' in data) || (data.accountCode is string && data.accountCode.size() <= 60)) &&
+        (!('recordedAt' in data) || (data.recordedAt is string && data.recordedAt.size() <= 64)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidEncryptedCredential(data) {
+      return data.keys().hasAll([
+          'ownerId', 'credentialType', 'accountLabel', 'ciphertext', 'iv',
+          'authTag', 'algorithm', 'keyVersion', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'credentialType', 'accountLabel', 'ciphertext', 'iv',
+          'authTag', 'algorithm', 'keyVersion', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.credentialType in ['GMAIL', 'US_MAIL', 'MEGA'] &&
+        data.accountLabel is string && data.accountLabel.size() >= 2 && data.accountLabel.size() <= 160 &&
+        data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 4096 &&
+        data.iv is string && data.iv.size() >= 12 && data.iv.size() <= 128 &&
+        data.authTag is string && data.authTag.size() >= 12 && data.authTag.size() <= 128 &&
+        data.algorithm == 'aes-256-gcm' &&
+        data.keyVersion is string && data.keyVersion.size() >= 1 && data.keyVersion.size() <= 32 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAutomationWorkflow(data) {
+      return data.keys().hasAll([
+          'ownerId', 'workflowName', 'accountRef', 'platform', 'trigger',
+          'status', 'progressPercent', 'environment', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'workflowName', 'accountRef', 'accountId', 'gmailAccountId', 'gmailEmail',
+          'platform', 'trigger', 'status', 'progressPercent', 'setupStage',
+          'startedAt', 'completedAt', 'lastActivityAt', 'executionResult', 'lastError',
+          'manualCompleted', 'oauthConnected', 'environment', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.workflowName is string && data.workflowName.size() >= 2 && data.workflowName.size() <= 140 &&
+        data.accountRef is string && data.accountRef.size() >= 2 && data.accountRef.size() <= 160 &&
+        (!('accountId' in data) || (data.accountId is string && data.accountId.size() <= 128)) &&
+        (!('gmailAccountId' in data) || (data.gmailAccountId is string && data.gmailAccountId.size() <= 128)) &&
+        (!('gmailEmail' in data) || (data.gmailEmail is string && data.gmailEmail.size() <= 160)) &&
+        data.platform in ['GMAIL', 'MEGAPERSONALS'] &&
+        data.trigger in ['MANUAL', 'OAUTH_CALLBACK', 'SCHEDULED'] &&
+        data.status in ['IDLE', 'RUNNING', 'PAUSED', 'COMPLETED', 'FAILED', 'MANUAL_ACTION_REQUIRED'] &&
+        data.progressPercent is int && data.progressPercent >= 0 && data.progressPercent <= 100 &&
+        (!('setupStage' in data) || (data.setupStage is string && data.setupStage.size() <= 120)) &&
+        (!('startedAt' in data) || (data.startedAt is string && data.startedAt.size() <= 64)) &&
+        (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64)) &&
+        (!('lastActivityAt' in data) || (data.lastActivityAt is string && data.lastActivityAt.size() <= 64)) &&
+        (!('executionResult' in data) || (data.executionResult is string && data.executionResult.size() <= 400)) &&
+        (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500)) &&
+        (!('manualCompleted' in data) || data.manualCompleted is bool) &&
+        (!('oauthConnected' in data) || data.oauthConnected is bool) &&
+        data.environment in ['demo_sandbox', 'production'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAutomationExecution(data) {
+      return data.keys().hasAll([
+          'ownerId', 'workflowId', 'workflowName', 'accountRef', 'platform',
+          'trigger', 'status', 'summary', 'startedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'workflowId', 'workflowName', 'accountRef', 'platform',
+          'trigger', 'status', 'summary', 'errorMessage', 'actorEmail',
+          'startedAt', 'completedAt', 'environment', 'createdAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.workflowId is string && isValidId(data.workflowId) &&
+        data.workflowName is string && data.workflowName.size() >= 2 && data.workflowName.size() <= 140 &&
+        data.accountRef is string && data.accountRef.size() >= 2 && data.accountRef.size() <= 160 &&
+        data.platform in ['GMAIL', 'MEGAPERSONALS'] &&
+        data.trigger in ['MANUAL', 'OAUTH_CALLBACK', 'SCHEDULED'] &&
+        data.status in ['IDLE', 'RUNNING', 'PAUSED', 'COMPLETED', 'FAILED', 'MANUAL_ACTION_REQUIRED'] &&
+        data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 500 &&
+        (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500)) &&
+        (!('actorEmail' in data) || (data.actorEmail is string && data.actorEmail.size() <= 160)) &&
+        data.startedAt is string && data.startedAt.size() >= 4 && data.startedAt.size() <= 64 &&
+        (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64)) &&
+        (!('environment' in data) || (data.environment in ['demo_sandbox', 'production'])) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTokenRevocation(data) {
+      return data.keys().hasAll([
+          'ownerId', 'tokenId', 'tokenLabel', 'tokenPrefix', 'revokedByEmail', 'reason', 'revokedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'tokenId', 'tokenLabel', 'tokenPrefix', 'revokedByEmail', 'reason', 'revokedAt', 'createdAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.tokenId is string && isValidId(data.tokenId) &&
+        data.tokenLabel is string && data.tokenLabel.size() >= 2 && data.tokenLabel.size() <= 100 &&
+        data.tokenPrefix is string && data.tokenPrefix.size() >= 4 && data.tokenPrefix.size() <= 24 &&
+        data.revokedByEmail is string && data.revokedByEmail.size() >= 3 && data.revokedByEmail.size() <= 160 &&
+        data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 300 &&
+        data.revokedAt is string && data.revokedAt.size() >= 4 && data.revokedAt.size() <= 64 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTokenUsageLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'tokenId', 'tokenLabel', 'action', 'outcome', 'actorEmail', 'recordedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'tokenId', 'tokenLabel', 'action', 'outcome', 'actorEmail',
+          'scopeChecked', 'clientIp', 'details', 'recordedAt', 'createdAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.tokenId is string && isValidId(data.tokenId) &&
+        data.tokenLabel is string && data.tokenLabel.size() >= 2 && data.tokenLabel.size() <= 100 &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.outcome in ['ALLOWED', 'REJECTED', 'RATE_LIMITED', 'REVOKED', 'EXPIRED'] &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160 &&
+        (!('scopeChecked' in data) || (data.scopeChecked is string && data.scopeChecked.size() <= 120)) &&
+        (!('clientIp' in data) || (data.clientIp is string && data.clientIp.size() <= 64)) &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 300)) &&
+        data.recordedAt is string && data.recordedAt.size() >= 4 && data.recordedAt.size() <= 64 &&
+        data.createdAt is timestamp;
     }
 
     // Admins collection (only adminmegaproads@gmail.com holds admin privilege)
@@ -548,6 +800,112 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(metricId) && isSuperAdmin();
+    }
+
+    // Gmail account directory records (read-only for Subscribers; adminmegaproads@gmail.com may write)
+    match /gmail_accounts/{gmailId} {
+      allow get: if isValidId(gmailId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(gmailId) && isSuperAdmin() && isValidGmailAccount(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(gmailId) && isSuperAdmin() && isValidGmailAccount(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(gmailId) && isSuperAdmin();
+    }
+
+    // US Mail account records (read-only for Subscribers; adminmegaproads@gmail.com may write)
+    match /us_mail_accounts/{usMailId} {
+      allow get: if isValidId(usMailId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(usMailId) && isSuperAdmin() && isValidUsMailAccount(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(usMailId) && isSuperAdmin() && isValidUsMailAccount(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(usMailId) && isSuperAdmin();
+    }
+
+    // Authorized IPv4/IPv6 addresses and proxy allowlist rules (only adminmegaproads@gmail.com may write)
+    match /authorized_ips/{ipId} {
+      allow get: if isValidId(ipId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(ipId) && isSuperAdmin() && isValidAuthorizedIp(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(ipId) && isSuperAdmin() && isValidAuthorizedIp(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(ipId) && isSuperAdmin();
+    }
+
+    // IP authorization & login access audit logs (append-only; only adminmegaproads@gmail.com may create)
+    match /ip_access_logs/{logId} {
+      allow get: if isValidId(logId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(logId) && isSuperAdmin() && isValidIpAccessLog(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // AES-256-GCM encrypted credential envelopes (strictly Super Admin only; never readable by Subscribers)
+    match /account_credentials/{credentialId} {
+      allow get: if isValidId(credentialId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(credentialId) && isSuperAdmin() && isValidEncryptedCredential(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(credentialId) && isSuperAdmin() && isValidEncryptedCredential(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(credentialId) && isSuperAdmin();
+    }
+
+    // Automation Dashboard workflows (only adminmegaproads@gmail.com may write)
+    match /automation_workflows/{workflowId} {
+      allow get: if isValidId(workflowId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(workflowId) && isSuperAdmin() && isValidAutomationWorkflow(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(workflowId) && isSuperAdmin() && isValidAutomationWorkflow(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(workflowId) && isSuperAdmin();
+    }
+
+    // Immutable Automation Dashboard execution logs (append-only; adminmegaproads@gmail.com only on create)
+    match /automation_executions/{executionId} {
+      allow get: if isValidId(executionId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(executionId) && isSuperAdmin() && isValidAutomationExecution(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Immutable Token revocation records (append-only; adminmegaproads@gmail.com only on create)
+    match /token_revocations/{revocationId} {
+      allow get: if isValidId(revocationId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(revocationId) && isSuperAdmin() && isValidTokenRevocation(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Immutable Token usage & verification logs (append-only; adminmegaproads@gmail.com only on create)
+    match /token_usage_logs/{usageId} {
+      allow get: if isValidId(usageId) && (isOwner(existing().ownerId) || isSuperAdmin());
+      allow list: if isSuperAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(usageId) && isSuperAdmin() && isValidTokenUsageLog(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

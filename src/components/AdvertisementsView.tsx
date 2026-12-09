@@ -1064,7 +1064,7 @@ export function AdvertisementsView({
                           alt="Authorized advertisement media"
                           className="w-full h-full object-cover"
                           onError={(e) => {
-                            (e.currentTarget as HTMLImageElement).style.display = 'none';
+                            e.currentTarget.classList.add('hidden');
                           }}
                         />
                       </div>

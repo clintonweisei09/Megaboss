@@ -18,10 +18,14 @@ export function StatusLabel({ status }: StatusLabelProps) {
     normalized === 'SUCCESS' ||
     normalized === 'AVAILABLE' ||
     normalized === 'READY' ||
-    normalized === 'CONNECTED'
+    normalized === 'CONNECTED' ||
+    normalized === 'ONLINE' ||
+    normalized === 'ALLOWED' ||
+    normalized === 'LOGIN_ALLOWED' ||
+    normalized === 'RESOURCE_ALLOWED'
   ) {
     return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
         <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
         <span>{status.replace(/_/g, ' ')}</span>
       </span>
@@ -37,11 +41,11 @@ export function StatusLabel({ status }: StatusLabelProps) {
     );
   }
 
-  if (normalized === 'NOT_CONFIGURED') {
+  if (normalized === 'NOT_CONFIGURED' || normalized === 'NEVER') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap">
         <Clock className="w-3.5 h-3.5 shrink-0" />
-        <span>NOT CONFIGURED</span>
+        <span>{status.replace(/_/g, ' ')}</span>
       </span>
     );
   }
@@ -57,12 +61,13 @@ export function StatusLabel({ status }: StatusLabelProps) {
     normalized === 'QUEUED' ||
     normalized === 'RUNNING' ||
     normalized === 'SCHEDULED' ||
+    normalized === 'MANUAL_ACTION_REQUIRED' ||
     normalized === 'WARN' ||
     normalized === 'DEGRADED' ||
     normalized === 'NEEDS_REAUTH'
   ) {
     return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
+      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
         <Clock className="w-3.5 h-3.5 shrink-0" />
         <span>{status.replace(/_/g, ' ')}</span>
       </span>
@@ -72,16 +77,21 @@ export function StatusLabel({ status }: StatusLabelProps) {
   if (
     normalized === 'FAILED' ||
     normalized === 'CONNECTION_FAILED' ||
+    normalized === 'RATE_LIMITED' ||
     normalized === 'SUSPENDED' ||
     normalized === 'REJECTED' ||
     normalized === 'REVOKED' ||
+    normalized === 'BLOCKED' ||
+    normalized === 'INACTIVE' ||
+    normalized === 'LOGIN_REJECTED' ||
+    normalized === 'RESOURCE_BLOCKED' ||
     normalized === 'EXPIRED' ||
     normalized === 'ERROR' ||
     normalized === 'RESTRICTED' ||
     normalized === 'TOKEN_EXPIRED'
   ) {
     return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-400 whitespace-nowrap">
+      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-700 dark:text-red-400 whitespace-nowrap">
         <XCircle className="w-3.5 h-3.5 shrink-0" />
         <span>{status.replace(/_/g, ' ')}</span>
       </span>

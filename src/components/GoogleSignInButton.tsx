@@ -91,9 +91,18 @@ export function AuthGateScreen({
     <div className="min-h-screen bg-auth-canvas text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-200">
       {/* Minimal Single-Row Header */}
       <header className="h-16 px-6 lg:px-10 bg-white/75 dark:bg-slate-950/70 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-8 shrink-0">
-        <span className="font-display text-lg font-bold tracking-tight bg-gradient-to-r from-red-600 to-rose-600 dark:from-red-400 dark:to-rose-400 bg-clip-text text-transparent whitespace-nowrap shrink-0">
-          MegaManager
-        </span>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <span className="w-8 h-8 rounded-lg overflow-hidden border border-emerald-500/40 bg-slate-950 shrink-0 shadow-xs">
+            <img
+              src="/assets/aistudio/megaman_24e967b9.png"
+              alt="MegaManager logo"
+              className="w-full h-full object-cover"
+            />
+          </span>
+          <span className="font-display text-lg font-bold tracking-tight bg-gradient-to-r from-emerald-600 to-green-500 dark:from-emerald-400 dark:to-lime-300 bg-clip-text text-transparent whitespace-nowrap shrink-0">
+            MegaManager
+          </span>
+        </div>
 
         <div className="flex items-center gap-3 shrink-0">
           <WebsiteTrafficEye
@@ -130,9 +139,13 @@ export function AuthGateScreen({
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{ opacity: 1, scale: 1 }}
                 transition={{ duration: 0.2, delay: 0.04, ease: [0.16, 1, 0.3, 1] }}
-                className="w-11 h-11 rounded-xl bg-gradient-to-br from-slate-900 via-slate-800 to-blue-900 dark:from-blue-600 dark:to-indigo-600 text-white flex items-center justify-center shadow-sm"
+                className="w-12 h-12 rounded-xl overflow-hidden border border-emerald-500/40 bg-slate-950 flex items-center justify-center shadow-sm"
               >
-                <ShieldCheck className="w-5 h-5" />
+                <img
+                  src="/assets/aistudio/megaman_24e967b9.png"
+                  alt="MegaManager"
+                  className="w-full h-full object-cover"
+                />
               </motion.div>
 
               <div className="space-y-2">

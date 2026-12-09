@@ -17,9 +17,23 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   public static getDerivedStateFromError(error: Error): State {
+    let message = error.message || 'An unexpected application error occurred.';
+    const trimmed = message.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as { error?: unknown; path?: unknown };
+        if (typeof parsed.error === 'string' && parsed.error.trim()) {
+          message = parsed.path
+            ? `${parsed.error.trim()} (${String(parsed.path)})`
+            : parsed.error.trim();
+        }
+      } catch {
+        // Keep original message
+      }
+    }
     return {
       hasError: true,
-      errorMessage: error.message || 'An unexpected application error occurred.',
+      errorMessage: message,
     };
   }
 

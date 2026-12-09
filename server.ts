@@ -7,10 +7,33 @@ import { createServer as createViteServer } from 'vite';
 import { requireAdmin, requireAuth, type AuthRequest } from './src/server/authMiddleware.ts';
 import { isAuthorizedAdminEmail } from './src/lib/accessControl.ts';
 import {
+  getCredentialVaultStatus,
+  revealSecret,
+  sealSecret,
+} from './src/server/credentialVault.ts';
+import {
+  enforceIpAllowlistMiddleware,
+  evaluateIpAccess,
+  getIpSecuritySnapshot,
+  getTrustedClientIp,
+  removeServerIpEntry,
+  revokeServerIpEntry,
+  setIpEnforcementMode,
+  syncAllowlistEntriesFromClient,
+  upsertServerIpEntry,
+  validateIpAddress,
+  type ServerIpEntry,
+} from './src/server/ipAuthService.ts';
+import {
+  checkAndConsumeTokenRateLimit,
   checkComplianceRules,
   evaluateTaskCompliance,
   generateInternalToken,
-  verifyInternalToken,
+  getBulkOnboardingQuotaStatus,
+  prepareBulkOnboardingBatch,
+  revokeServerTokenHash,
+  verifyInternalTokenWithPolicy,
+  type BulkOnboardingInputRow,
 } from './src/server/services.ts';
 import {
   confirmSmsOtp,
@@ -40,8 +63,7 @@ dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const FIRESTORE_DATABASE_ID =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  'ai-studio-fde783d9-7416-4328-b3ba-bd943de6a3ac';
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -66,6 +88,7 @@ function encodeBase64Url(input: string): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
@@ -207,7 +230,13 @@ async function startServer() {
         'POST /api/integrations/:category/check',
         'POST /api/tokens/generate',
         'POST /api/tokens/verify',
+        'POST /api/tokens/revoke',
+        'POST /api/ip-auth/validate',
         'POST /api/automation/evaluate',
+        'POST /api/automation/workflows/execute',
+        'GET /api/automation/quota',
+        'POST /api/automation/bulk-onboarding/plan',
+        'POST /api/automation/ads/prepare-batch',
         'GET /api/verifications/providers',
         'POST /api/verifications/phone/validate',
         'POST /api/verifications/phone/request-otp',
@@ -224,7 +253,209 @@ async function startServer() {
     });
   });
 
-  app.get('/api/accounts/samples', requireAuth, (_req: AuthRequest, res) => {
+  // --- Server-Side IP Authorization & Encrypted Credential Vault ---
+
+  app.get('/api/ip-auth/context', requireAuth, (req: AuthRequest, res) => {
+    const { ipAddress, ipVersion } = getTrustedClientIp(req);
+    const snapshot = getIpSecuritySnapshot();
+    const matched = snapshot.entries.find((e) => e.ipAddress === ipAddress) || null;
+    res.json({
+      clientIp: ipAddress,
+      ipVersion,
+      enforcementMode: snapshot.enforcementMode,
+      isAllowlisted: Boolean(matched && matched.status === 'ACTIVE'),
+      matchedEntry: matched,
+      totalRegisteredIps: snapshot.entries.length,
+      onlineAuthorizedIps: snapshot.entries.filter((e) => e.status === 'ACTIVE').length,
+      logs: snapshot.logs.slice(0, 120),
+      vaultStatus: getCredentialVaultStatus(),
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/ip-auth/verify-session', requireAuth, (req: AuthRequest, res) => {
+    const { ipAddress, ipVersion } = getTrustedClientIp(req);
+    const actorEmail = req.user?.email || 'unknown';
+    const result = evaluateIpAccess({
+      ipAddress,
+      ipVersion,
+      actorEmail,
+      kind: 'LOGIN',
+      resourcePath: '/login',
+    });
+
+    if (!result.allowed) {
+      res.status(403).json({
+        allowed: false,
+        code: 'IP_NOT_AUTHORIZED',
+        clientIp: ipAddress,
+        ipVersion,
+        enforcementMode: result.enforcementMode,
+        reason: result.reason,
+        logEntry: result.logEntry,
+      });
+      return;
+    }
+
+    res.json({
+      allowed: true,
+      clientIp: ipAddress,
+      ipVersion,
+      enforcementMode: result.enforcementMode,
+      reason: result.reason,
+      matchedEntry: result.matchedEntry,
+      logEntry: result.logEntry,
+    });
+  });
+
+  app.post('/api/ip-auth/allowlist/sync', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    const entries = Array.isArray(req.body?.entries) ? (req.body.entries as ServerIpEntry[]) : [];
+    syncAllowlistEntriesFromClient(entries);
+    const snapshot = getIpSecuritySnapshot();
+    res.json({
+      syncedCount: snapshot.entries.length,
+      enforcementMode: snapshot.enforcementMode,
+      entries: snapshot.entries,
+    });
+  });
+
+  app.post('/api/ip-auth/validate', requireAuth, (req: AuthRequest, res) => {
+    const raw = String(req.body?.ipAddress || '');
+    const allowSuspectRange = Boolean(req.body?.confirmSuspectIpOverride);
+    res.json(validateIpAddress(raw, { allowSuspectRange }));
+  });
+
+  app.post('/api/ip-auth/allowlist', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    try {
+      const connStatus = req.body?.connectionStatus;
+      const entry = upsertServerIpEntry(
+        {
+          id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+          ipAddress: String(req.body?.ipAddress || ''),
+          proxyLabel: String(req.body?.proxyLabel || 'Authorized IP'),
+          proxyReference: typeof req.body?.proxyReference === 'string' ? req.body.proxyReference : undefined,
+          associatedAccountId:
+            typeof req.body?.associatedAccountId === 'string' ? req.body.associatedAccountId : undefined,
+          associatedAccountLabel:
+            typeof req.body?.associatedAccountLabel === 'string' ? req.body.associatedAccountLabel : undefined,
+          associatedGmailId:
+            typeof req.body?.associatedGmailId === 'string' ? req.body.associatedGmailId : undefined,
+          associatedGmailEmail:
+            typeof req.body?.associatedGmailEmail === 'string' ? req.body.associatedGmailEmail : undefined,
+          connectionStatus:
+            connStatus === 'ONLINE' || connStatus === 'OFFLINE' || connStatus === 'DEGRADED' || connStatus === 'UNKNOWN'
+              ? connStatus
+              : undefined,
+          status:
+            req.body?.status === 'REVOKED' || req.body?.status === 'BLOCKED' ? req.body.status : 'ACTIVE',
+          enforceLoginRestriction:
+            typeof req.body?.enforceLoginRestriction === 'boolean' ? req.body.enforceLoginRestriction : true,
+          confirmSuspectIpOverride: Boolean(req.body?.confirmSuspectIpOverride),
+        },
+        req.user?.email || 'admin'
+      );
+      res.json({ entry, snapshot: getIpSecuritySnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to register IP.' });
+    }
+  });
+
+  app.post('/api/ip-auth/revoke', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    const target = String(req.body?.id || req.body?.ipAddress || '').trim();
+    if (!target) {
+      res.status(400).json({ error: 'IP id or ipAddress is required.' });
+      return;
+    }
+    const updated = revokeServerIpEntry(target, req.user?.email || 'admin');
+    if (!updated) {
+      res.status(404).json({ error: 'IP entry not found in server allowlist.' });
+      return;
+    }
+    res.json({ entry: updated, snapshot: getIpSecuritySnapshot() });
+  });
+
+  app.delete('/api/ip-auth/allowlist/:id', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    const idRemoved = removeServerIpEntry(String(req.params.id || ''));
+    const ipParam = typeof req.query.ip === 'string' ? req.query.ip : '';
+    const ipRemoved = ipParam ? removeServerIpEntry(ipParam) : false;
+    res.json({ removed: idRemoved || ipRemoved, snapshot: getIpSecuritySnapshot() });
+  });
+
+  app.post('/api/ip-auth/settings', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    const requestedMode = req.body?.enforcementMode === 'ENFORCE' ? 'ENFORCE' : 'MONITOR';
+    const { ipAddress, ipVersion } = getTrustedClientIp(req);
+    const snapshot = getIpSecuritySnapshot();
+
+    if (requestedMode === 'ENFORCE') {
+      const hasActive = snapshot.entries.some((e) => e.status === 'ACTIVE');
+      const currentAllowed = snapshot.entries.some(
+        (e) => e.ipAddress === ipAddress && e.status === 'ACTIVE'
+      );
+      if (!hasActive || !currentAllowed) {
+        res.status(400).json({
+          error: `Register and activate your current IP (${ipAddress}) before enabling Strict IP Enforcement so you do not lock yourself out.`,
+        });
+        return;
+      }
+    }
+
+    const mode = setIpEnforcementMode(
+      requestedMode,
+      req.user?.email || 'admin',
+      ipAddress,
+      ipVersion
+    );
+    res.json({ enforcementMode: mode, snapshot: getIpSecuritySnapshot() });
+  });
+
+  app.get('/api/ip-auth/logs', requireAuth, (_req: AuthRequest, res) => {
+    const snapshot = getIpSecuritySnapshot();
+    res.json({
+      enforcementMode: snapshot.enforcementMode,
+      logs: snapshot.logs,
+    });
+  });
+
+  app.get('/api/credentials/status', requireAuth, (_req: AuthRequest, res) => {
+    res.json(getCredentialVaultStatus());
+  });
+
+  app.post(
+    '/api/credentials/seal',
+    requireAuth,
+    requireAdmin,
+    enforceIpAllowlistMiddleware,
+    (req: AuthRequest, res) => {
+      try {
+        const envelope = sealSecret(String(req.body?.plaintext || ''));
+        res.json(envelope);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to seal credential.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/credentials/reveal',
+    requireAuth,
+    requireAdmin,
+    enforceIpAllowlistMiddleware,
+    (req: AuthRequest, res) => {
+      try {
+        const plaintext = revealSecret({
+          ciphertext: String(req.body?.ciphertext || ''),
+          iv: String(req.body?.iv || ''),
+          authTag: String(req.body?.authTag || ''),
+          algorithm: typeof req.body?.algorithm === 'string' ? req.body.algorithm : 'aes-256-gcm',
+        });
+        res.json({ plaintext });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to reveal credential.' });
+      }
+    }
+  );
+
+  app.get('/api/accounts/samples', requireAuth, enforceIpAllowlistMiddleware, (_req: AuthRequest, res) => {
     res.json({
       count: SAMPLE_ACCOUNT_RECORDS.length,
       collection: 'advertiser_accounts',
@@ -282,22 +513,85 @@ async function startServer() {
     });
   });
 
-  app.post('/api/tokens/generate', requireAuth, requireAdmin, (req: AuthRequest, res) => {
-    const ttlDays = typeof req.body?.ttlDays === 'number' ? req.body.ttlDays : 90;
-    const generated = generateInternalToken(ttlDays);
-    res.json(generated);
+  app.post('/api/tokens/generate', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, (req: AuthRequest, res) => {
+    const rate = checkAndConsumeTokenRateLimit(`token-gen:${req.user?.uid || 'admin'}`, 20);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Token generation rate limit exceeded. Retry in ${rate.retryAfterSeconds}s.`,
+        retryAfterSeconds: rate.retryAfterSeconds,
+      });
+      return;
+    }
+    try {
+      const body = req.body ?? {};
+      const hasExplicitDays = typeof body.ttlDays === 'number' && Number.isFinite(body.ttlDays);
+      const expirationType =
+        body.expirationType === 'NEVER_EXPIRES' || body.expirationType === 'CUSTOM_DATE' || body.expirationType === 'DAYS'
+          ? body.expirationType
+          : body.neverExpires === true
+          ? 'NEVER_EXPIRES'
+          : typeof body.customExpiresAt === 'string' && body.customExpiresAt.trim()
+          ? 'CUSTOM_DATE'
+          : hasExplicitDays && body.neverExpires !== true
+          ? 'DAYS'
+          : 'NEVER_EXPIRES';
+      const generated = generateInternalToken({
+        ttlDays: hasExplicitDays ? body.ttlDays : null,
+        expirationType,
+        customExpiresAt: typeof body.customExpiresAt === 'string' ? body.customExpiresAt : undefined,
+        neverExpires: expirationType === 'NEVER_EXPIRES' || Boolean(body.neverExpires),
+        scopes: Array.isArray(body.scopes) ? body.scopes.map(String) : undefined,
+        rateLimitPerMin: typeof body.rateLimitPerMin === 'number' ? body.rateLimitPerMin : undefined,
+      });
+      res.json(generated);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid token generation parameters.' });
+    }
   });
 
-  app.post('/api/tokens/verify', requireAuth, requireAdmin, (req: AuthRequest, res) => {
-    const { candidate, expectedHash } = req.body ?? {};
+  app.post('/api/tokens/verify', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, (req: AuthRequest, res) => {
+    const {
+      candidate,
+      expectedHash,
+      status,
+      expiresAt,
+      neverExpires,
+      scopes,
+      requiredScope,
+      rateLimitPerMin,
+    } = req.body ?? {};
     if (typeof candidate !== 'string' || typeof expectedHash !== 'string') {
       res.status(400).json({ error: 'candidate and expectedHash strings are required.' });
       return;
     }
-    res.json({ valid: verifyInternalToken(candidate, expectedHash) });
+    const result = verifyInternalTokenWithPolicy({
+      candidate,
+      expectedHash,
+      status: typeof status === 'string' ? status : undefined,
+      expiresAt: typeof expiresAt === 'string' ? expiresAt : undefined,
+      neverExpires: Boolean(neverExpires),
+      scopes: Array.isArray(scopes) ? scopes.map(String) : undefined,
+      requiredScope: typeof requiredScope === 'string' ? requiredScope : undefined,
+      rateLimitPerMin: typeof rateLimitPerMin === 'number' ? rateLimitPerMin : undefined,
+    });
+    if (result.outcome === 'RATE_LIMITED') {
+      res.status(429).json(result);
+      return;
+    }
+    res.json(result);
   });
 
-  app.post('/api/accounts/validate-csv', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  app.post('/api/tokens/revoke', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, (req: AuthRequest, res) => {
+    const tokenHash = typeof req.body?.tokenHash === 'string' ? req.body.tokenHash.trim() : '';
+    if (!tokenHash) {
+      res.status(400).json({ error: 'tokenHash is required.' });
+      return;
+    }
+    revokeServerTokenHash(tokenHash);
+    res.json({ revoked: true, tokenHashPrefix: tokenHash.slice(0, 12), revokedAt: new Date().toISOString() });
+  });
+
+  app.post('/api/accounts/validate-csv', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, (req: AuthRequest, res) => {
     const csvText = req.body?.csvText;
     const MAX_CSV_BYTES = 20 * 1024 * 1024;
     if (typeof csvText !== 'string' || Buffer.byteLength(csvText, 'utf-8') > MAX_CSV_BYTES) {
@@ -346,6 +640,377 @@ async function startServer() {
     });
     res.json(result);
   });
+
+  app.post(
+    '/api/automation/workflows/execute',
+    requireAuth,
+    requireAdmin,
+    enforceIpAllowlistMiddleware,
+    async (req: AuthRequest, res) => {
+      const body = req.body ?? {};
+      const platform = body.platform === 'GMAIL' ? 'GMAIL' : body.platform === 'MEGAPERSONALS' ? 'MEGAPERSONALS' : null;
+      const action = ['START', 'PAUSE', 'RESUME', 'COMPLETE_MANUAL'].includes(body.action)
+        ? (body.action as 'START' | 'PAUSE' | 'RESUME' | 'COMPLETE_MANUAL')
+        : null;
+      const accountRef = typeof body.accountRef === 'string' ? body.accountRef.trim() : '';
+      const gmailEmail = typeof body.gmailEmail === 'string' ? body.gmailEmail.trim() : '';
+      const assignedIpAddress =
+        typeof body.assignedIpAddress === 'string' ? body.assignedIpAddress.trim() : '';
+      const startedAt = new Date().toISOString();
+
+      if (!platform || !action) {
+        res.status(400).json({ error: 'Valid platform (GMAIL or MEGAPERSONALS) and action are required.' });
+        return;
+      }
+
+      if (action === 'PAUSE') {
+        res.json({
+          status: 'PAUSED',
+          progressPercent:
+            typeof body.currentProgress === 'number' ? Math.max(0, Math.min(99, Math.round(body.currentProgress))) : 25,
+          setupStage: 'Paused by Administrator',
+          executionResult: 'Workflow paused by administrator. Resume or complete manually when ready.',
+          startedAt,
+          lastActivityAt: startedAt,
+        });
+        return;
+      }
+
+      if (action === 'COMPLETE_MANUAL') {
+        if (!accountRef || (platform === 'MEGAPERSONALS' && (!gmailEmail || !gmailEmail.includes('@')))) {
+          res.json({
+            status: 'FAILED',
+            progressPercent: 20,
+            setupStage: 'Preflight Validation Failed',
+            lastError:
+              platform === 'MEGAPERSONALS'
+                ? 'Cannot complete manually without both an Account Reference and a valid associated Gmail address.'
+                : 'Account reference is required to complete Gmail workflow.',
+            executionResult: 'Manual completion blocked by missing account metadata.',
+            startedAt,
+            completedAt: new Date().toISOString(),
+            lastActivityAt: new Date().toISOString(),
+          });
+          return;
+        }
+        if (assignedIpAddress) {
+          const ipCheck = validateIpAddress(assignedIpAddress);
+          if (!ipCheck.valid) {
+            res.json({
+              status: 'FAILED',
+              progressPercent: 25,
+              setupStage: 'IP Validation Failed',
+              lastError: ipCheck.error || 'Assigned IP address is invalid.',
+              executionResult: 'Manual completion blocked due to invalid assigned IP address.',
+              startedAt,
+              completedAt: new Date().toISOString(),
+              lastActivityAt: new Date().toISOString(),
+            });
+            return;
+          }
+        }
+        const now = new Date().toISOString();
+        res.json({
+          status: 'COMPLETED',
+          progressPercent: 100,
+          manualCompleted: true,
+          setupStage: 'Manually Completed',
+          executionResult: `Confirmed manually by ${req.user?.email || 'admin'} after official ${
+            platform === 'GMAIL' ? 'Google OAuth / Gmail' : 'MegaPersonals portal'
+          } verification.`,
+          startedAt,
+          completedAt: now,
+          lastActivityAt: now,
+        });
+        return;
+      }
+
+      // START or RESUME
+      if (platform === 'GMAIL') {
+        const googleAccessToken =
+          req.header('x-google-access-token') ||
+          (typeof body.googleAccessToken === 'string' ? body.googleAccessToken : '');
+
+        if (!gmailEmail || !gmailEmail.includes('@')) {
+          const now = new Date().toISOString();
+          res.json({
+            status: 'FAILED',
+            progressPercent: 10,
+            oauthConnected: false,
+            setupStage: 'Email Validation Failed',
+            lastError: 'Enter or select a valid Gmail email address before running the Gmail connection workflow.',
+            executionResult: 'Gmail connection check failed: invalid email address.',
+            startedAt,
+            completedAt: now,
+            lastActivityAt: now,
+          });
+          return;
+        }
+
+        if (!googleAccessToken) {
+          const now = new Date().toISOString();
+          res.json({
+            status: 'MANUAL_ACTION_REQUIRED',
+            progressPercent: 35,
+            oauthConnected: false,
+            setupStage: 'Google OAuth Authorization Required',
+            executionResult:
+              'No active Google OAuth token in this session. Click Connect Google OAuth to authorize Gmail API access, or complete manually.',
+            startedAt,
+            lastActivityAt: now,
+          });
+          return;
+        }
+
+        try {
+          const profileRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+            headers: { Authorization: `Bearer ${googleAccessToken}` },
+          });
+          const now = new Date().toISOString();
+          if (!profileRes.ok) {
+            const errText = await profileRes.text();
+            res.json({
+              status: 'FAILED',
+              progressPercent: 40,
+              oauthConnected: false,
+              setupStage: 'OAuth Profile Check Failed',
+              lastError: `Gmail API returned HTTP ${profileRes.status}: ${errText.slice(0, 220)}`,
+              executionResult: `Gmail OAuth verification failed with HTTP ${profileRes.status}.`,
+              startedAt,
+              completedAt: now,
+              lastActivityAt: now,
+            });
+            return;
+          }
+
+          const profile = (await profileRes.json()) as {
+            emailAddress?: string;
+            messagesTotal?: number;
+          };
+          const authedEmail = (profile.emailAddress || '').trim();
+          res.json({
+            status: 'COMPLETED',
+            progressPercent: 100,
+            oauthConnected: true,
+            connectedEmail: authedEmail || gmailEmail,
+            setupStage: 'OAuth Verified',
+            executionResult: `Verified live Gmail OAuth session (${authedEmail || gmailEmail}, ${
+              profile.messagesTotal ?? 0
+            } total messages).`,
+            startedAt,
+            completedAt: now,
+            lastActivityAt: now,
+          });
+          return;
+        } catch (err) {
+          const now = new Date().toISOString();
+          res.json({
+            status: 'FAILED',
+            progressPercent: 40,
+            oauthConnected: false,
+            setupStage: 'Gmail API Network Error',
+            lastError: err instanceof Error ? err.message : 'Unable to reach Gmail API.',
+            executionResult: 'Gmail OAuth profile verification failed due to network error.',
+            startedAt,
+            completedAt: now,
+            lastActivityAt: now,
+          });
+          return;
+        }
+      }
+
+      // MEGAPERSONALS START / RESUME (strictly authorized/compliant preflight + manual official portal handoff)
+      if (!accountRef || !gmailEmail || !gmailEmail.includes('@')) {
+        const now = new Date().toISOString();
+        res.json({
+          status: 'FAILED',
+          progressPercent: 15,
+          setupStage: 'Missing Account Reference or Gmail',
+          lastError:
+            'MegaPersonals setup requires a valid Account Reference and an associated Gmail address.',
+          executionResult: 'Preflight failed: missing account reference or associated Gmail.',
+          startedAt,
+          completedAt: now,
+          lastActivityAt: now,
+        });
+        return;
+      }
+
+      if (assignedIpAddress) {
+        const ipCheck = validateIpAddress(assignedIpAddress);
+        if (!ipCheck.valid) {
+          const now = new Date().toISOString();
+          res.json({
+            status: 'FAILED',
+            progressPercent: 25,
+            setupStage: 'Invalid Assigned IP',
+            lastError: ipCheck.error || 'Assigned IP address failed IPv4/IPv6 validation.',
+            executionResult: 'Preflight failed: invalid assigned IP address.',
+            startedAt,
+            completedAt: now,
+            lastActivityAt: now,
+          });
+          return;
+        }
+      }
+
+      const compliance = evaluateTaskCompliance({
+        taskType: 'ACCOUNT_SYNC',
+        requiresManualApproval: false,
+        isApproved: true,
+        retryCount: 0,
+        maxRetries: 3,
+      });
+
+      const now = new Date().toISOString();
+      if (!compliance.allowed) {
+        res.json({
+          status: 'FAILED',
+          progressPercent: 30,
+          setupStage: 'Compliance Guard Blocked',
+          lastError: compliance.reason,
+          executionResult: compliance.reason,
+          startedAt,
+          completedAt: now,
+          lastActivityAt: now,
+        });
+        return;
+      }
+
+      res.json({
+        status: 'MANUAL_ACTION_REQUIRED',
+        progressPercent: 65,
+        setupStage: 'Authorized Portal Verification Required',
+        executionResult: `Preflight checks passed for ${accountRef} (Gmail: ${gmailEmail}). Complete official MegaPersonals verification in the authorized portal, then click Complete Manually.`,
+        startedAt,
+        lastActivityAt: now,
+      });
+    }
+  );
+
+  app.get('/api/automation/quota', requireAuth, requireAdmin, (_req: AuthRequest, res) => {
+    res.json(getBulkOnboardingQuotaStatus());
+  });
+
+  app.post(
+    '/api/automation/bulk-onboarding/plan',
+    requireAuth,
+    requireAdmin,
+    enforceIpAllowlistMiddleware,
+    (req: AuthRequest, res) => {
+      const body = req.body ?? {};
+      const dryRun = Boolean(body.dryRun);
+      let rows: BulkOnboardingInputRow[] = [];
+
+      if (Array.isArray(body.rows)) {
+        rows = body.rows.map((r: Record<string, unknown>, idx: number) => ({
+          accountCode: String(r.accountCode || `MP-${(idx + 1).toString().padStart(3, '0')}`),
+          advertiserName: String(r.advertiserName || ''),
+          email: String(r.email || ''),
+          gmailProvider: typeof r.gmailProvider === 'string' ? r.gmailProvider : undefined,
+          primaryState: String(r.primaryState || 'NY'),
+          primaryCity: String(r.primaryCity || 'New York City'),
+          targetZip: String(r.targetZip || '10019'),
+          mobileNumber: typeof r.mobileNumber === 'string' ? r.mobileNumber : undefined,
+          ipAddress: typeof r.ipAddress === 'string' ? r.ipAddress : undefined,
+          proxyReference: typeof r.proxyReference === 'string' ? r.proxyReference : undefined,
+        }));
+      } else if (typeof body.csvText === 'string' && body.csvText.trim()) {
+        const parsed = parseAccountsCsv(body.csvText, {
+          fillMissingDefaults: true,
+          defaultEnvironment: 'production',
+        });
+        if (parsed.errors.length > 0 && parsed.validRows.length === 0) {
+          res.status(400).json({ error: parsed.errors[0], errors: parsed.errors, quota: getBulkOnboardingQuotaStatus() });
+          return;
+        }
+        rows = parsed.validRows.map((r) => ({
+          accountCode: r.accountCode,
+          advertiserName: r.advertiserName,
+          email: r.email,
+          gmailProvider: r.email.split('@')[1] || 'gmail.com',
+          primaryState: r.primaryState,
+          primaryCity: r.primaryCity,
+          targetZip: r.targetZip,
+          mobileNumber: r.mobileNumber,
+        }));
+      }
+
+      const result = prepareBulkOnboardingBatch(rows, { dryRun });
+      if (!result.ok && result.accepted.length === 0) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.post(
+    '/api/automation/ads/prepare-batch',
+    requireAuth,
+    requireAdmin,
+    enforceIpAllowlistMiddleware,
+    (req: AuthRequest, res) => {
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (items.length === 0 || items.length > 100) {
+        res.status(400).json({ error: 'Provide between 1 and 100 advertisement items to prepare.' });
+        return;
+      }
+
+      const prepared: Array<{
+        accountId: string;
+        accountCode: string;
+        title: string;
+        category: 'WOMEN SEEK MEN';
+        description: string;
+        targetCity: string;
+        targetState: string;
+        targetZip: string;
+        age: number;
+      }> = [];
+      const rejected: Array<{ accountCode: string; reason: string }> = [];
+
+      for (const raw of items as Array<Record<string, unknown>>) {
+        const accountId = String(raw.accountId || '').trim();
+        const accountCode = String(raw.accountCode || '').trim();
+        const advertiserName = String(raw.advertiserName || accountCode).trim();
+        const targetCity = String(raw.targetCity || 'New York City').trim();
+        const targetState = String(raw.targetState || 'NY').trim().toUpperCase().slice(0, 2);
+        const targetZip = String(raw.targetZip || '10019').trim();
+        const rawAge = Number(raw.age);
+        const age = Number.isInteger(rawAge) && rawAge >= 18 && rawAge <= 99 ? rawAge : 24;
+        const title =
+          String(raw.title || `${advertiserName} — Verified Companion in ${targetCity}, ${targetState}`).trim();
+        const description = String(
+          raw.description ||
+            `Verified adult directory listing (${accountCode}) welcoming respectful inquiries in ${targetCity}, ${targetState} (${targetZip}). Category: Women seek men. Consenting adults 18+ only.`
+        ).trim();
+
+        const compliance = checkComplianceRules(title, description);
+        if (!accountId || !accountCode) {
+          rejected.push({ accountCode: accountCode || 'UNKNOWN', reason: 'Missing accountId or accountCode.' });
+          continue;
+        }
+        if (!compliance.compliant) {
+          rejected.push({ accountCode, reason: compliance.issues.join(' ') });
+          continue;
+        }
+        prepared.push({
+          accountId,
+          accountCode,
+          title: title.slice(0, 140),
+          category: 'WOMEN SEEK MEN',
+          description: description.slice(0, 2000),
+          targetCity,
+          targetState,
+          targetZip,
+          age,
+        });
+      }
+
+      res.json({ prepared, rejected });
+    }
+  );
 
   app.get('/api/verifications/providers', requireAuth, (_req: AuthRequest, res) => {
     res.json({
@@ -639,10 +1304,10 @@ async function startServer() {
     }
   }
 
-  app.get('/api/gmail/messages', requireAuth, requireAdmin, handleGmailMessages);
-  app.post('/api/gmail/messages', requireAuth, requireAdmin, handleGmailMessages);
+  app.get('/api/gmail/messages', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, handleGmailMessages);
+  app.post('/api/gmail/messages', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, handleGmailMessages);
 
-  app.post('/api/gmail/send', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+  app.post('/api/gmail/send', requireAuth, requireAdmin, enforceIpAllowlistMiddleware, async (req: AuthRequest, res) => {
     const bodyToken =
       req.body && typeof req.body === 'object' && typeof req.body.googleAccessToken === 'string'
         ? req.body.googleAccessToken

@@ -146,6 +146,11 @@ describe('Firestore Security Rules & Blueprint Invariants (Single-Admin Lock)', 
       'approval_requests',
       'notifications',
       'verification_records',
+      'gmail_accounts',
+      'us_mail_accounts',
+      'authorized_ips',
+      'account_credentials',
+      'automation_workflows',
     ];
 
     for (const col of operationalCollections) {
@@ -159,6 +164,51 @@ describe('Firestore Security Rules & Blueprint Invariants (Single-Admin Lock)', 
       expect(block).toContain('incoming().ownerId == existing().ownerId');
       expect(block).toContain('incoming().createdAt == existing().createdAt');
     }
+
+    const ipLogBlock = rulesContent.slice(
+      rulesContent.indexOf('match /ip_access_logs/{logId}'),
+      rulesContent.indexOf('match /account_credentials/{credentialId}')
+    );
+    expect(ipLogBlock).toContain('allow create: if isValidId(logId) && isSuperAdmin()');
+    expect(ipLogBlock).toContain('allow update, delete: if false;');
+
+    const credBlock = rulesContent.slice(
+      rulesContent.indexOf('match /account_credentials/{credentialId}'),
+      rulesContent.indexOf('match /automation_workflows/{workflowId}')
+    );
+    expect(credBlock).toContain('allow get: if isValidId(credentialId) && isSuperAdmin();');
+    expect(credBlock).toContain('allow list: if isSuperAdmin();');
+    expect(credBlock).toContain('isValidEncryptedCredential(incoming())');
+    expect(rulesContent).toContain("data.algorithm == 'aes-256-gcm'");
+  });
+
+  it('enforces append-only immutability on automation_executions, token_revocations, and token_usage_logs plus proxy/unlimited-token schemas', () => {
+    const appendOnlyCollections = [
+      'automation_executions',
+      'token_revocations',
+      'token_usage_logs',
+    ];
+    for (const col of appendOnlyCollections) {
+      const start = rulesContent.indexOf(`match /${col}/`);
+      const nextMatch = rulesContent.indexOf('\n    match /', start + 1);
+      const block = nextMatch === -1 ? rulesContent.slice(start) : rulesContent.slice(start, nextMatch);
+      expect(block).toContain('&& isSuperAdmin() &&');
+      expect(block).toContain('allow update, delete: if false;');
+    }
+
+    expect(rulesContent).toContain("'proxyReference'");
+    expect(rulesContent).toContain("'associatedGmailEmail'");
+    expect(rulesContent).toContain("'connectionStatus'");
+    expect(rulesContent).toContain("'neverExpires'");
+    expect(rulesContent).toContain("'NEVER_EXPIRES'");
+    expect(rulesContent).toContain("'rateLimitPerMin'");
+
+    expect(blueprint.entities.AutomationWorkflow).toBeDefined();
+    expect(blueprint.entities.AutomationExecution).toBeDefined();
+    expect(blueprint.entities.TokenRevocation).toBeDefined();
+    expect(blueprint.entities.TokenUsageLog).toBeDefined();
+    expect(blueprint.entities.AuthorizedIp.properties.proxyReference).toBeDefined();
+    expect(blueprint.entities.IntegrationCredential.properties.neverExpires).toBeDefined();
   });
 
   it('enforces single-admin check and Subscriber role labels in accessControl helper', () => {

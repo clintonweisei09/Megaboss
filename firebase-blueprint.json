@@ -53,6 +53,18 @@
         "profilePhotoUrl": { "type": "string", "maxLength": 200000 },
         "notes": { "type": "string", "maxLength": 1000 },
         "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "gmailAccountId": { "type": "string", "maxLength": 128 },
+        "gmailProvider": { "type": "string", "maxLength": 80 },
+        "gmailEmail": { "type": "string", "maxLength": 160 },
+        "gmailCredentialId": { "type": "string", "maxLength": 128 },
+        "usMailAccountId": { "type": "string", "maxLength": 128 },
+        "usMailEmail": { "type": "string", "maxLength": 160 },
+        "usMailCredentialId": { "type": "string", "maxLength": 128 },
+        "assignedIpId": { "type": "string", "maxLength": 128 },
+        "assignedIpAddress": { "type": "string", "maxLength": 64 },
+        "proxyReference": { "type": "string", "maxLength": 60 },
+        "ipRestrictionEnabled": { "type": "boolean" },
+        "archived": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -232,6 +244,14 @@
         "health": { "type": "string", "enum": ["HEALTHY", "DEGRADED", "REVOKED"] },
         "scopes": { "type": "array" },
         "expiresAt": { "type": "string", "maxLength": 64 },
+        "expirationType": { "type": "string", "enum": ["DAYS", "CUSTOM_DATE", "NEVER_EXPIRES"] },
+        "neverExpires": { "type": "boolean" },
+        "validityDays": { "type": "integer" },
+        "rateLimitPerMin": { "type": "integer" },
+        "revokedAt": { "type": "string", "maxLength": 64 },
+        "revocationReason": { "type": "string", "maxLength": 300 },
+        "lastUsedAt": { "type": "string", "maxLength": 64 },
+        "usageCount": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -326,6 +346,193 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["totalVisitors", "totalViews", "createdAt", "updatedAt"]
+    },
+    "GmailAccount": {
+      "title": "GmailAccount",
+      "description": "Gmail account directory record linked to OAuth status, encrypted credential ref, MegaPersonals, and US Mail records.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "provider": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["ACTIVE", "PENDING", "INACTIVE"] },
+        "oauthConnected": { "type": "boolean" },
+        "connectionHealth": { "type": "string", "enum": ["HEALTHY", "TOKEN_EXPIRED", "DISCONNECTED", "NEEDS_REAUTH"] },
+        "credentialId": { "type": "string", "maxLength": 128 },
+        "linkedMegaAccountId": { "type": "string", "maxLength": 128 },
+        "linkedUsMailId": { "type": "string", "maxLength": 128 },
+        "lastUpdatedAt": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "email", "provider", "status", "oauthConnected", "connectionHealth", "createdAt", "updatedAt"]
+    },
+    "UsMailAccount": {
+      "title": "UsMailAccount",
+      "description": "US Mail account record linked to encrypted credential reference, Gmail, MegaPersonals, and authorized IP.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "provider": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["ACTIVE", "PENDING", "INACTIVE"] },
+        "credentialId": { "type": "string", "maxLength": 128 },
+        "linkedGmailId": { "type": "string", "maxLength": 128 },
+        "linkedMegaAccountId": { "type": "string", "maxLength": 128 },
+        "assignedIpId": { "type": "string", "maxLength": 128 },
+        "lastUpdatedAt": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "email", "provider", "status", "createdAt", "updatedAt"]
+    },
+    "AuthorizedIp": {
+      "title": "AuthorizedIp",
+      "description": "Registered IPv4/IPv6 address and proxy label used for server-side login and protected-resource authorization.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ipAddress": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "ipVersion": { "type": "string", "enum": ["IPv4", "IPv6"] },
+        "proxyLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "proxyReference": { "type": "string", "maxLength": 60 },
+        "associatedAccountId": { "type": "string", "maxLength": 128 },
+        "associatedAccountLabel": { "type": "string", "maxLength": 120 },
+        "associatedGmailId": { "type": "string", "maxLength": 128 },
+        "associatedGmailEmail": { "type": "string", "maxLength": 160 },
+        "connectionStatus": { "type": "string", "enum": ["ONLINE", "OFFLINE", "DEGRADED", "UNKNOWN"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED", "BLOCKED"] },
+        "enforceLoginRestriction": { "type": "boolean" },
+        "lastConnectionAt": { "type": "string", "maxLength": 64 },
+        "lastConnectionStatus": { "type": "string", "enum": ["ALLOWED", "REJECTED", "NEVER"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ipAddress", "ipVersion", "proxyLabel", "status", "enforceLoginRestriction", "createdAt", "updatedAt"]
+    },
+    "IpAccessLog": {
+      "title": "IpAccessLog",
+      "description": "Immutable IP authorization audit log recording successful and rejected login/resource attempts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ipAddress": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "ipVersion": { "type": "string", "enum": ["IPv4", "IPv6", "UNKNOWN"] },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "outcome": { "type": "string", "enum": ["LOGIN_ALLOWED", "LOGIN_REJECTED", "RESOURCE_ALLOWED", "RESOURCE_BLOCKED", "IP_ADDED", "IP_REVOKED", "IP_UPDATED"] },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "accountCode": { "type": "string", "maxLength": 60 },
+        "recordedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ipAddress", "ipVersion", "actorEmail", "outcome", "reason", "createdAt"]
+    },
+    "EncryptedCredential": {
+      "title": "EncryptedCredential",
+      "description": "AES-256-GCM encrypted credential envelope sealed by the application server; never stores or exposes raw passwords.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "credentialType": { "type": "string", "enum": ["GMAIL", "US_MAIL", "MEGA"] },
+        "accountLabel": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "ciphertext": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "iv": { "type": "string", "minLength": 12, "maxLength": 128 },
+        "authTag": { "type": "string", "minLength": 12, "maxLength": 128 },
+        "algorithm": { "type": "string", "enum": ["aes-256-gcm"] },
+        "keyVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "credentialType", "accountLabel", "ciphertext", "iv", "authTag", "algorithm", "keyVersion", "createdAt", "updatedAt"]
+    },
+    "AutomationWorkflow": {
+      "title": "AutomationWorkflow",
+      "description": "Authorized Gmail OAuth and MegaPersonals account setup workflow definition and live execution state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workflowName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "accountRef": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "gmailAccountId": { "type": "string", "maxLength": 128 },
+        "gmailEmail": { "type": "string", "maxLength": 160 },
+        "platform": { "type": "string", "enum": ["GMAIL", "MEGAPERSONALS"] },
+        "trigger": { "type": "string", "enum": ["MANUAL", "OAUTH_CALLBACK", "SCHEDULED"] },
+        "status": { "type": "string", "enum": ["IDLE", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "MANUAL_ACTION_REQUIRED"] },
+        "progressPercent": { "type": "integer" },
+        "setupStage": { "type": "string", "maxLength": 120 },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "lastActivityAt": { "type": "string", "maxLength": 64 },
+        "executionResult": { "type": "string", "maxLength": 400 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "manualCompleted": { "type": "boolean" },
+        "oauthConnected": { "type": "boolean" },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "workflowName", "accountRef", "platform", "trigger", "status", "progressPercent", "environment", "createdAt", "updatedAt"]
+    },
+    "AutomationExecution": {
+      "title": "AutomationExecution",
+      "description": "Immutable backend execution log record for an automation workflow run.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workflowId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workflowName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "accountRef": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "platform": { "type": "string", "enum": ["GMAIL", "MEGAPERSONALS"] },
+        "trigger": { "type": "string", "enum": ["MANUAL", "OAUTH_CALLBACK", "SCHEDULED"] },
+        "status": { "type": "string", "enum": ["IDLE", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "MANUAL_ACTION_REQUIRED"] },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "startedAt": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["demo_sandbox", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "workflowId", "workflowName", "accountRef", "platform", "trigger", "status", "summary", "startedAt", "createdAt"]
+    },
+    "TokenRevocation": {
+      "title": "TokenRevocation",
+      "description": "Immutable token revocation audit record for hashed internal application tokens.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tokenId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tokenLabel": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "tokenPrefix": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "revokedByEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "revokedAt": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "tokenId", "tokenLabel", "tokenPrefix", "revokedByEmail", "reason", "revokedAt", "createdAt"]
+    },
+    "TokenUsageLog": {
+      "title": "TokenUsageLog",
+      "description": "Immutable verification and API scope/rate-limit usage log for internal application tokens.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tokenId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tokenLabel": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "outcome": { "type": "string", "enum": ["ALLOWED", "REJECTED", "RATE_LIMITED", "REVOKED", "EXPIRED"] },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "scopeChecked": { "type": "string", "maxLength": 120 },
+        "clientIp": { "type": "string", "maxLength": 64 },
+        "details": { "type": "string", "maxLength": 300 },
+        "recordedAt": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "tokenId", "tokenLabel", "action", "outcome", "actorEmail", "recordedAt", "createdAt"]
     }
   },
   "firestore": {
@@ -340,6 +547,26 @@
     "/advertiser_accounts/{accountId}": {
       "schema": { "$ref": "#/entities/AdvertiserAccount" },
       "description": "Authorized MegaPersonals advertiser accounts."
+    },
+    "/gmail_accounts/{gmailId}": {
+      "schema": { "$ref": "#/entities/GmailAccount" },
+      "description": "Gmail account directory records linked with OAuth, MegaPersonals, and US Mail."
+    },
+    "/us_mail_accounts/{usMailId}": {
+      "schema": { "$ref": "#/entities/UsMailAccount" },
+      "description": "US Mail account records linked with Gmail, MegaPersonals, and authorized IP."
+    },
+    "/authorized_ips/{ipId}": {
+      "schema": { "$ref": "#/entities/AuthorizedIp" },
+      "description": "Registered IPv4/IPv6 addresses and allowlist login restriction rules."
+    },
+    "/ip_access_logs/{logId}": {
+      "schema": { "$ref": "#/entities/IpAccessLog" },
+      "description": "Immutable IP authorization audit logs."
+    },
+    "/account_credentials/{credentialId}": {
+      "schema": { "$ref": "#/entities/EncryptedCredential" },
+      "description": "AES-256-GCM encrypted credential envelopes strictly readable by Super Admin only."
     },
     "/email_connections/{connectionId}": {
       "schema": { "$ref": "#/entities/EmailConnection" },
@@ -388,6 +615,22 @@
     "/site_metrics/{metricId}": {
       "schema": { "$ref": "#/entities/SiteMetrics" },
       "description": "Persistent website visitor and view counters."
+    },
+    "/automation_workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/AutomationWorkflow" },
+      "description": "Authorized Gmail OAuth and MegaPersonals account setup workflows."
+    },
+    "/automation_executions/{executionId}": {
+      "schema": { "$ref": "#/entities/AutomationExecution" },
+      "description": "Immutable execution history logs for automation workflows."
+    },
+    "/token_revocations/{revocationId}": {
+      "schema": { "$ref": "#/entities/TokenRevocation" },
+      "description": "Immutable token revocation records."
+    },
+    "/token_usage_logs/{usageId}": {
+      "schema": { "$ref": "#/entities/TokenUsageLog" },
+      "description": "Immutable token usage and verification logs."
     }
   }
 }

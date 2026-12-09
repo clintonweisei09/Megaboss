@@ -29,11 +29,20 @@ import type {
   AdvertiserAccount,
   ApprovalRequest,
   AuditLog,
+  AuthorizedIpRecord,
+  AutomationExecution,
   AutomationLog,
   AutomationTask,
+  AutomationWorkflow,
   EmailConnection,
+  EncryptedCredentialRecord,
+  GmailAccountRecord,
   IntegrationCredential,
+  IpAccessLogRecord,
   NotificationItem,
+  TokenRevocationRecord,
+  TokenUsageLogRecord,
+  UsMailAccountRecord,
   UserProfile,
   VerificationRecord,
 } from '../types/megamanager.ts';
@@ -153,6 +162,11 @@ export function subscribeCollection<T>(
       scopedQuery,
       (snapshot) => mapAndEmit(snapshot.docs),
       (error) => {
+        if (isBootstrappedAdmin && isPermissionDeniedError(error)) {
+          onAdminRulesSyncNeeded?.();
+          onData([]);
+          return;
+        }
         try {
           handleFirestoreError(error, OperationType.LIST, collectionName);
         } catch (e) {
@@ -220,6 +234,22 @@ export async function recordAuditLog(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, 'audit_logs');
+  }
+}
+
+async function safeRecordAuditLog(
+  ownerId: string,
+  actorUid: string,
+  actorEmail: string,
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  summary: string
+): Promise<void> {
+  try {
+    await recordAuditLog(ownerId, actorUid, actorEmail, action, resourceType, resourceId, summary);
+  } catch (auditErr) {
+    console.warn(`Primary write succeeded; audit log (${action}) skipped:`, auditErr);
   }
 }
 
@@ -321,7 +351,11 @@ export async function createAdvertiserAccount(
       accountDoc.profileTokenPrefix = payload.profileTokenPrefix.slice(0, 40);
     }
     if (typeof payload.mobileNumber === 'string' && payload.mobileNumber.trim()) {
-      const cleanMobile = payload.mobileNumber.trim().slice(0, 24);
+      const cleanMobile = payload.mobileNumber
+        .replace(/\./g, '-')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 24);
       if (/^[+0-9()\-\s]{7,24}$/.test(cleanMobile)) {
         accountDoc.mobileNumber = cleanMobile;
       }
@@ -341,6 +375,20 @@ export async function createAdvertiserAccount(
       }
       accountDoc.profilePhotoUrl = cleanPhoto;
     }
+    if (payload.gmailAccountId) accountDoc.gmailAccountId = payload.gmailAccountId.slice(0, 128);
+    if (payload.gmailProvider) accountDoc.gmailProvider = payload.gmailProvider.slice(0, 80);
+    if (payload.gmailEmail) accountDoc.gmailEmail = payload.gmailEmail.slice(0, 160);
+    if (payload.gmailCredentialId) accountDoc.gmailCredentialId = payload.gmailCredentialId.slice(0, 128);
+    if (payload.usMailAccountId) accountDoc.usMailAccountId = payload.usMailAccountId.slice(0, 128);
+    if (payload.usMailEmail) accountDoc.usMailEmail = payload.usMailEmail.slice(0, 160);
+    if (payload.usMailCredentialId) accountDoc.usMailCredentialId = payload.usMailCredentialId.slice(0, 128);
+    if (payload.assignedIpId) accountDoc.assignedIpId = payload.assignedIpId.slice(0, 128);
+    if (payload.assignedIpAddress) accountDoc.assignedIpAddress = payload.assignedIpAddress.slice(0, 64);
+    if (payload.proxyReference) accountDoc.proxyReference = payload.proxyReference.slice(0, 60);
+    if (typeof payload.ipRestrictionEnabled === 'boolean') {
+      accountDoc.ipRestrictionEnabled = payload.ipRestrictionEnabled;
+    }
+    if (typeof payload.archived === 'boolean') accountDoc.archived = payload.archived;
 
     const docRef = await addDoc(collection(db, 'advertiser_accounts'), accountDoc);
     try {
@@ -460,6 +508,42 @@ export async function updateAdvertiserAccount(
   }
   if (updates.notes !== undefined) allowed.notes = updates.notes.slice(0, 1000);
   if (updates.lastSyncedAt !== undefined) allowed.lastSyncedAt = updates.lastSyncedAt.slice(0, 64);
+  if (updates.gmailAccountId !== undefined) {
+    allowed.gmailAccountId = updates.gmailAccountId ? updates.gmailAccountId.slice(0, 128) : deleteField();
+  }
+  if (updates.gmailProvider !== undefined) {
+    allowed.gmailProvider = updates.gmailProvider ? updates.gmailProvider.slice(0, 80) : deleteField();
+  }
+  if (updates.gmailEmail !== undefined) {
+    allowed.gmailEmail = updates.gmailEmail ? updates.gmailEmail.slice(0, 160) : deleteField();
+  }
+  if (updates.gmailCredentialId !== undefined) {
+    allowed.gmailCredentialId = updates.gmailCredentialId ? updates.gmailCredentialId.slice(0, 128) : deleteField();
+  }
+  if (updates.usMailAccountId !== undefined) {
+    allowed.usMailAccountId = updates.usMailAccountId ? updates.usMailAccountId.slice(0, 128) : deleteField();
+  }
+  if (updates.usMailEmail !== undefined) {
+    allowed.usMailEmail = updates.usMailEmail ? updates.usMailEmail.slice(0, 160) : deleteField();
+  }
+  if (updates.usMailCredentialId !== undefined) {
+    allowed.usMailCredentialId = updates.usMailCredentialId ? updates.usMailCredentialId.slice(0, 128) : deleteField();
+  }
+  if (updates.assignedIpId !== undefined) {
+    allowed.assignedIpId = updates.assignedIpId ? updates.assignedIpId.slice(0, 128) : deleteField();
+  }
+  if (updates.assignedIpAddress !== undefined) {
+    allowed.assignedIpAddress = updates.assignedIpAddress ? updates.assignedIpAddress.slice(0, 64) : deleteField();
+  }
+  if (updates.proxyReference !== undefined) {
+    allowed.proxyReference = updates.proxyReference ? updates.proxyReference.slice(0, 60) : deleteField();
+  }
+  if (updates.ipRestrictionEnabled !== undefined) {
+    allowed.ipRestrictionEnabled = Boolean(updates.ipRestrictionEnabled);
+  }
+  if (updates.archived !== undefined) {
+    allowed.archived = Boolean(updates.archived);
+  }
 
   try {
     await updateDoc(doc(db, 'advertiser_accounts', id), allowed);
@@ -559,13 +643,30 @@ export async function replaceDemoSandboxWithProductionAccounts(
   const failedDeletes: string[] = [];
   const CONCURRENCY = 4;
 
+  let permissionDeniedErr: unknown = null;
+
   // Phase 1: Permanently save each source Production account as an ACTIVE Demo Sandbox default
   for (let i = 0; i < sources.length; i += CONCURRENCY) {
+    if (permissionDeniedErr) break;
     const chunk = sources.slice(i, i + CONCURRENCY);
     await Promise.all(
       chunk.map(async (src) => {
+        if (permissionDeniedErr) return;
         try {
-          const cleanCode = src.accountCode.trim().slice(0, 40);
+          const rawCode = (src.accountCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 40);
+          const cleanCode = rawCode.length >= 3 ? rawCode : `MP-SYNC-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+          const rawName = (src.advertiserName || cleanCode).trim().slice(0, 120);
+          const cleanName = rawName.length >= 2 ? rawName : cleanCode;
+          const rawBiz = (src.businessIdentifier || cleanCode).trim().slice(0, 120);
+          const cleanBiz = rawBiz.length >= 2 ? rawBiz : cleanCode;
+          const rawEmail = (src.email || '').trim().slice(0, 160);
+          const cleanEmail = rawEmail.length >= 5 && rawEmail.includes('@') ? rawEmail : `${cleanCode.toLowerCase()}@example.com`;
+          const rawState = (src.primaryState || 'NY').trim().replace(/[^a-zA-Z]/g, '').slice(0, 2).toUpperCase();
+          const cleanState = rawState.length === 2 ? rawState : 'NY';
+          const rawCity = (src.primaryCity || 'New York City').trim().slice(0, 80);
+          const cleanCity = rawCity.length >= 2 ? rawCity : 'New York City';
+          const rawZip = (src.targetZip || '10019').trim().slice(0, 10);
+          const cleanZip = rawZip.length >= 5 ? rawZip : '10019';
           const tokenBalance =
             typeof src.tokenBalance === 'number' && Number.isFinite(src.tokenBalance)
               ? Math.max(0, Math.min(1000000, Math.round(src.tokenBalance)))
@@ -574,16 +675,15 @@ export async function replaceDemoSandboxWithProductionAccounts(
           const demoDoc: Record<string, unknown> = {
             ownerId,
             accountCode: cleanCode,
-            advertiserName: src.advertiserName.trim().slice(0, 120),
-            businessIdentifier: src.businessIdentifier.trim().slice(0, 120),
-            email: src.email.trim().slice(0, 160),
+            advertiserName: cleanName,
+            businessIdentifier: cleanBiz,
+            email: cleanEmail,
             status: 'ACTIVE',
-            verificationStatus:
-              src.verificationStatus === 'VERIFIED_MANUAL' ? 'VERIFIED_MANUAL' : 'VERIFIED_MANUAL',
+            verificationStatus: 'VERIFIED_MANUAL',
             availabilityStatus: 'AVAILABLE',
-            primaryState: src.primaryState.trim().slice(0, 2).toUpperCase(),
-            primaryCity: src.primaryCity.trim().slice(0, 80),
-            targetZip: src.targetZip.trim().slice(0, 10),
+            primaryState: cleanState,
+            primaryCity: cleanCity,
+            targetZip: cleanZip,
             environment: 'demo_sandbox',
             tokenBalance,
             notes: (src.notes || 'Default Demo Sandbox account synced from active Production directory.').slice(0, 1000),
@@ -611,8 +711,8 @@ export async function replaceDemoSandboxWithProductionAccounts(
           createdCount += 1;
         } catch (err) {
           failedCreates.push(`${src.accountCode}: ${err instanceof Error ? err.message : 'Save failed'}`);
-          if (isPermissionDeniedError(err)) {
-            throw err;
+          if (isPermissionDeniedError(err) && !permissionDeniedErr) {
+            permissionDeniedErr = err;
           }
         } finally {
           completed += 1;
@@ -620,6 +720,10 @@ export async function replaceDemoSandboxWithProductionAccounts(
         }
       })
     );
+  }
+
+  if (permissionDeniedErr) {
+    handleFirestoreError(permissionDeniedErr, OperationType.CREATE, 'advertiser_accounts');
   }
 
   // Phase 2: Only remove old Demo Sandbox accounts once all new replacements succeeded
@@ -685,7 +789,7 @@ export async function createEmailConnection(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -742,7 +846,7 @@ export async function createAdvertisement(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -778,7 +882,7 @@ export async function updateAdvertisement(
     if (updates.confirmationRef !== undefined) allowed.confirmationRef = updates.confirmationRef.slice(0, 120);
 
     await updateDoc(doc(db, 'advertisements', id), allowed);
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -796,7 +900,7 @@ export async function deleteAdvertisement(id: string, ownerId: string, actorEmai
   assertAuthorizedAdmin();
   try {
     await deleteDoc(doc(db, 'advertisements', id));
-    await recordAuditLog(ownerId, ownerId, actorEmail, 'DELETE_AD', 'advertisements', id, `Deleted advertisement ${id}.`);
+    await safeRecordAuditLog(ownerId, ownerId, actorEmail, 'DELETE_AD', 'advertisements', id, `Deleted advertisement ${id}.`);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `advertisements/${id}`);
   }
@@ -839,7 +943,7 @@ export async function createAdLocation(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -877,7 +981,7 @@ export async function submitApprovalRequest(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -909,7 +1013,7 @@ export async function resolveApprovalRequest(
       confirmationEvidence: (confirmationEvidence || '').slice(0, 200),
       updatedAt: serverTimestamp(),
     });
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       reviewerEmail,
@@ -984,20 +1088,44 @@ export async function saveIntegrationCredential(
 ): Promise<string> {
   assertAuthorizedAdmin();
   try {
-    const docRef = await addDoc(collection(db, 'integration_credentials'), {
+    const docBody: Record<string, unknown> = {
       ownerId,
-      ...payload,
+      label: payload.label.slice(0, 100),
+      tokenKind: payload.tokenKind,
+      provider: payload.provider,
+      tokenPrefix: payload.tokenPrefix.slice(0, 24),
+      tokenHash: payload.tokenHash.slice(0, 128),
+      status: payload.status,
+      health: payload.health,
+      scopes: (payload.scopes || []).slice(0, 10),
+      expiresAt: payload.expiresAt.slice(0, 64),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
-    await recordAuditLog(
+    };
+    if (payload.expirationType) docBody.expirationType = payload.expirationType;
+    if (typeof payload.neverExpires === 'boolean') docBody.neverExpires = payload.neverExpires;
+    if (payload.validityDays !== undefined) {
+      docBody.validityDays =
+        payload.validityDays === null
+          ? null
+          : Math.max(1, Math.min(3650, Math.round(payload.validityDays)));
+    }
+    if (typeof payload.rateLimitPerMin === 'number' && Number.isFinite(payload.rateLimitPerMin)) {
+      docBody.rateLimitPerMin = Math.max(1, Math.min(10000, Math.round(payload.rateLimitPerMin)));
+    }
+    if (typeof payload.usageCount === 'number' && Number.isFinite(payload.usageCount)) {
+      docBody.usageCount = Math.max(0, Math.round(payload.usageCount));
+    }
+
+    const docRef = await addDoc(collection(db, 'integration_credentials'), docBody);
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
       'CREATE_TOKEN',
       'integration_credentials',
       docRef.id,
-      `Created ${payload.tokenKind} "${payload.label}" (${payload.tokenPrefix}...).`
+      `Created ${payload.tokenKind} "${payload.label}" (${payload.tokenPrefix}..., ${payload.neverExpires ? 'Never Expires' : `expires ${payload.expiresAt}`}).`
     );
     return docRef.id;
   } catch (err) {
@@ -1020,8 +1148,32 @@ export async function updateIntegrationCredential(
     if (updates.tokenPrefix !== undefined) allowed.tokenPrefix = updates.tokenPrefix;
     if (updates.tokenHash !== undefined) allowed.tokenHash = updates.tokenHash;
     if (updates.expiresAt !== undefined) allowed.expiresAt = updates.expiresAt;
+    if (updates.expirationType !== undefined) allowed.expirationType = updates.expirationType;
+    if (updates.neverExpires !== undefined) allowed.neverExpires = Boolean(updates.neverExpires);
+    if (updates.validityDays !== undefined) {
+      allowed.validityDays =
+        updates.validityDays === null
+          ? null
+          : Math.max(1, Math.min(3650, Math.round(updates.validityDays)));
+    }
+    if (updates.rateLimitPerMin !== undefined) {
+      allowed.rateLimitPerMin = Math.max(1, Math.min(10000, Math.round(updates.rateLimitPerMin)));
+    }
+    if (updates.revokedAt !== undefined) {
+      allowed.revokedAt = updates.revokedAt ? updates.revokedAt.slice(0, 64) : deleteField();
+    }
+    if (updates.revocationReason !== undefined) {
+      allowed.revocationReason = updates.revocationReason ? updates.revocationReason.slice(0, 300) : deleteField();
+    }
+    if (updates.lastUsedAt !== undefined) {
+      allowed.lastUsedAt = updates.lastUsedAt ? updates.lastUsedAt.slice(0, 64) : deleteField();
+    }
+    if (updates.usageCount !== undefined) {
+      allowed.usageCount = Math.max(0, Math.round(updates.usageCount));
+    }
+
     await updateDoc(doc(db, 'integration_credentials', id), allowed);
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -1054,7 +1206,7 @@ export async function updateUserRole(
     });
     const adminRef = doc(db, 'admins', safeTargetUid);
     await deleteDoc(adminRef).catch(() => {});
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -1100,7 +1252,7 @@ export async function createVerificationRecord(
 
     const docRef = await addDoc(collection(db, 'verification_records'), docBody);
 
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -1111,12 +1263,16 @@ export async function createVerificationRecord(
     );
 
     if (payload.status === 'PENDING') {
-      await addNotification(
-        ownerId,
-        `Verification Attention: ${payload.accountCode}`,
-        `${payload.verificationType} check via ${payload.providerName} is PENDING.`,
-        'info'
-      );
+      try {
+        await addNotification(
+          ownerId,
+          `Verification Attention: ${payload.accountCode}`,
+          `${payload.verificationType} check via ${payload.providerName} is PENDING.`,
+          'info'
+        );
+      } catch (notifErr) {
+        console.warn('Verification saved; follow-up notification skipped:', notifErr);
+      }
     }
 
     return docRef.id;
@@ -1148,7 +1304,7 @@ export async function updateVerificationRecord(
     if (updates.lastCheckedAt !== undefined) allowed.lastCheckedAt = updates.lastCheckedAt.slice(0, 64);
 
     await updateDoc(doc(db, 'verification_records', id), allowed);
-    await recordAuditLog(
+    await safeRecordAuditLog(
       ownerId,
       ownerId,
       actorEmail,
@@ -1161,3 +1317,599 @@ export async function updateVerificationRecord(
     handleFirestoreError(err, OperationType.UPDATE, `verification_records/${id}`);
   }
 }
+
+export async function createGmailAccount(
+  ownerId: string,
+  actorEmail: string,
+  payload: Omit<GmailAccountRecord, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  const cleanEmail = payload.email.trim().slice(0, 160);
+  if (cleanEmail.length < 5 || !cleanEmail.includes('@')) {
+    throw new Error('A valid Gmail address is required.');
+  }
+  try {
+    const docBody: Record<string, unknown> = {
+      ownerId,
+      email: cleanEmail,
+      provider: (payload.provider || 'gmail.com').trim().slice(0, 80),
+      status: payload.status || 'ACTIVE',
+      oauthConnected: Boolean(payload.oauthConnected),
+      connectionHealth: payload.connectionHealth || 'NEEDS_REAUTH',
+      lastUpdatedAt: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.credentialId) docBody.credentialId = payload.credentialId.slice(0, 128);
+    if (payload.linkedMegaAccountId) docBody.linkedMegaAccountId = payload.linkedMegaAccountId.slice(0, 128);
+    if (payload.linkedUsMailId) docBody.linkedUsMailId = payload.linkedUsMailId.slice(0, 128);
+    if (payload.notes) docBody.notes = payload.notes.slice(0, 500);
+
+    const docRef = await addDoc(collection(db, 'gmail_accounts'), docBody);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'CREATE_GMAIL_ACCOUNT',
+      'gmail_accounts',
+      docRef.id,
+      `Added Gmail account ${cleanEmail} (${docBody.status}).`
+    );
+    return docRef.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'gmail_accounts');
+  }
+}
+
+export async function updateGmailAccount(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  updates: Partial<GmailAccountRecord>
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    const allowed: Record<string, unknown> = {
+      lastUpdatedAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.email !== undefined) allowed.email = updates.email.trim().slice(0, 160);
+    if (updates.provider !== undefined) allowed.provider = updates.provider.trim().slice(0, 80);
+    if (updates.status !== undefined) allowed.status = updates.status;
+    if (updates.oauthConnected !== undefined) allowed.oauthConnected = Boolean(updates.oauthConnected);
+    if (updates.connectionHealth !== undefined) allowed.connectionHealth = updates.connectionHealth;
+    if (updates.credentialId !== undefined) {
+      allowed.credentialId = updates.credentialId ? updates.credentialId.slice(0, 128) : deleteField();
+    }
+    if (updates.linkedMegaAccountId !== undefined) {
+      allowed.linkedMegaAccountId = updates.linkedMegaAccountId ? updates.linkedMegaAccountId.slice(0, 128) : deleteField();
+    }
+    if (updates.linkedUsMailId !== undefined) {
+      allowed.linkedUsMailId = updates.linkedUsMailId ? updates.linkedUsMailId.slice(0, 128) : deleteField();
+    }
+    if (updates.notes !== undefined) allowed.notes = updates.notes.slice(0, 500);
+
+    await updateDoc(doc(db, 'gmail_accounts', id), allowed);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      updates.status === 'ACTIVE'
+        ? 'ACTIVATE_GMAIL_ACCOUNT'
+        : updates.status === 'INACTIVE'
+        ? 'DEACTIVATE_GMAIL_ACCOUNT'
+        : 'UPDATE_GMAIL_ACCOUNT',
+      'gmail_accounts',
+      id,
+      `Updated Gmail record ${updates.email || id}${updates.status ? ` (status: ${updates.status})` : ''}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `gmail_accounts/${id}`);
+  }
+}
+
+export async function deleteGmailAccount(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  emailLabel: string
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    await deleteDoc(doc(db, 'gmail_accounts', id));
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'DELETE_GMAIL_ACCOUNT',
+      'gmail_accounts',
+      id,
+      `Removed Gmail record ${emailLabel}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `gmail_accounts/${id}`);
+  }
+}
+
+export async function createUsMailAccount(
+  ownerId: string,
+  actorEmail: string,
+  payload: Omit<UsMailAccountRecord, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  const cleanEmail = payload.email.trim().slice(0, 160);
+  if (cleanEmail.length < 5 || !cleanEmail.includes('@')) {
+    throw new Error('A valid US Mail address is required.');
+  }
+  try {
+    const docBody: Record<string, unknown> = {
+      ownerId,
+      email: cleanEmail,
+      provider: (payload.provider || 'usmail.com').trim().slice(0, 80),
+      status: payload.status || 'ACTIVE',
+      lastUpdatedAt: new Date().toISOString(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.credentialId) docBody.credentialId = payload.credentialId.slice(0, 128);
+    if (payload.linkedGmailId) docBody.linkedGmailId = payload.linkedGmailId.slice(0, 128);
+    if (payload.linkedMegaAccountId) docBody.linkedMegaAccountId = payload.linkedMegaAccountId.slice(0, 128);
+    if (payload.assignedIpId) docBody.assignedIpId = payload.assignedIpId.slice(0, 128);
+    if (payload.notes) docBody.notes = payload.notes.slice(0, 500);
+
+    const docRef = await addDoc(collection(db, 'us_mail_accounts'), docBody);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'CREATE_USMAIL_ACCOUNT',
+      'us_mail_accounts',
+      docRef.id,
+      `Added US Mail account ${cleanEmail} (${docBody.status}).`
+    );
+    return docRef.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'us_mail_accounts');
+  }
+}
+
+export async function updateUsMailAccount(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  updates: Partial<UsMailAccountRecord>
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    const allowed: Record<string, unknown> = {
+      lastUpdatedAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.email !== undefined) allowed.email = updates.email.trim().slice(0, 160);
+    if (updates.provider !== undefined) allowed.provider = updates.provider.trim().slice(0, 80);
+    if (updates.status !== undefined) allowed.status = updates.status;
+    if (updates.credentialId !== undefined) {
+      allowed.credentialId = updates.credentialId ? updates.credentialId.slice(0, 128) : deleteField();
+    }
+    if (updates.linkedGmailId !== undefined) {
+      allowed.linkedGmailId = updates.linkedGmailId ? updates.linkedGmailId.slice(0, 128) : deleteField();
+    }
+    if (updates.linkedMegaAccountId !== undefined) {
+      allowed.linkedMegaAccountId = updates.linkedMegaAccountId ? updates.linkedMegaAccountId.slice(0, 128) : deleteField();
+    }
+    if (updates.assignedIpId !== undefined) {
+      allowed.assignedIpId = updates.assignedIpId ? updates.assignedIpId.slice(0, 128) : deleteField();
+    }
+    if (updates.notes !== undefined) allowed.notes = updates.notes.slice(0, 500);
+
+    await updateDoc(doc(db, 'us_mail_accounts', id), allowed);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'UPDATE_USMAIL_ACCOUNT',
+      'us_mail_accounts',
+      id,
+      `Updated US Mail record ${updates.email || id}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `us_mail_accounts/${id}`);
+  }
+}
+
+export async function deleteUsMailAccount(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  emailLabel: string
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    await deleteDoc(doc(db, 'us_mail_accounts', id));
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'DELETE_USMAIL_ACCOUNT',
+      'us_mail_accounts',
+      id,
+      `Removed US Mail record ${emailLabel}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `us_mail_accounts/${id}`);
+  }
+}
+
+export async function createAuthorizedIp(
+  ownerId: string,
+  actorEmail: string,
+  payload: Omit<AuthorizedIpRecord, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  try {
+    const docBody: Record<string, unknown> = {
+      ownerId,
+      ipAddress: payload.ipAddress.trim().slice(0, 64),
+      ipVersion: payload.ipVersion,
+      proxyLabel: (payload.proxyLabel || 'Authorized IP').trim().slice(0, 80),
+      status: payload.status || 'ACTIVE',
+      enforceLoginRestriction: Boolean(payload.enforceLoginRestriction),
+      lastConnectionStatus: payload.lastConnectionStatus || 'NEVER',
+      connectionStatus: payload.connectionStatus || (payload.status === 'ACTIVE' ? 'ONLINE' : 'OFFLINE'),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.proxyReference) docBody.proxyReference = payload.proxyReference.trim().slice(0, 60);
+    if (payload.associatedAccountId) docBody.associatedAccountId = payload.associatedAccountId.slice(0, 128);
+    if (payload.associatedAccountLabel) docBody.associatedAccountLabel = payload.associatedAccountLabel.slice(0, 120);
+    if (payload.associatedGmailId) docBody.associatedGmailId = payload.associatedGmailId.slice(0, 128);
+    if (payload.associatedGmailEmail) docBody.associatedGmailEmail = payload.associatedGmailEmail.slice(0, 160);
+    if (payload.lastConnectionAt) docBody.lastConnectionAt = payload.lastConnectionAt.slice(0, 64);
+    if (payload.notes) docBody.notes = payload.notes.slice(0, 500);
+
+    const docRef = await addDoc(collection(db, 'authorized_ips'), docBody);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'ADD_AUTHORIZED_IP',
+      'authorized_ips',
+      docRef.id,
+      `Registered ${payload.ipVersion} address ${docBody.ipAddress} (${docBody.proxyLabel}${docBody.proxyReference ? ` · Ref ${docBody.proxyReference}` : ''}).`
+    );
+    return docRef.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'authorized_ips');
+  }
+}
+
+export async function updateAuthorizedIp(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  updates: Partial<AuthorizedIpRecord>
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    const allowed: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.ipAddress !== undefined) allowed.ipAddress = updates.ipAddress.trim().slice(0, 64);
+    if (updates.ipVersion !== undefined) allowed.ipVersion = updates.ipVersion;
+    if (updates.proxyLabel !== undefined) allowed.proxyLabel = updates.proxyLabel.trim().slice(0, 80);
+    if (updates.proxyReference !== undefined) {
+      allowed.proxyReference = updates.proxyReference ? updates.proxyReference.trim().slice(0, 60) : deleteField();
+    }
+    if (updates.associatedAccountId !== undefined) {
+      allowed.associatedAccountId = updates.associatedAccountId ? updates.associatedAccountId.slice(0, 128) : deleteField();
+    }
+    if (updates.associatedAccountLabel !== undefined) {
+      allowed.associatedAccountLabel = updates.associatedAccountLabel ? updates.associatedAccountLabel.slice(0, 120) : deleteField();
+    }
+    if (updates.associatedGmailId !== undefined) {
+      allowed.associatedGmailId = updates.associatedGmailId ? updates.associatedGmailId.slice(0, 128) : deleteField();
+    }
+    if (updates.associatedGmailEmail !== undefined) {
+      allowed.associatedGmailEmail = updates.associatedGmailEmail ? updates.associatedGmailEmail.slice(0, 160) : deleteField();
+    }
+    if (updates.connectionStatus !== undefined) allowed.connectionStatus = updates.connectionStatus;
+    if (updates.status !== undefined) allowed.status = updates.status;
+    if (updates.enforceLoginRestriction !== undefined) {
+      allowed.enforceLoginRestriction = Boolean(updates.enforceLoginRestriction);
+    }
+    if (updates.lastConnectionAt !== undefined) allowed.lastConnectionAt = updates.lastConnectionAt.slice(0, 64);
+    if (updates.lastConnectionStatus !== undefined) allowed.lastConnectionStatus = updates.lastConnectionStatus;
+    if (updates.notes !== undefined) allowed.notes = updates.notes.slice(0, 500);
+
+    await updateDoc(doc(db, 'authorized_ips', id), allowed);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      updates.status === 'REVOKED' ? 'REVOKE_IP' : 'UPDATE_AUTHORIZED_IP',
+      'authorized_ips',
+      id,
+      `${updates.status === 'REVOKED' ? 'Revoked' : 'Updated'} IP entry ${updates.ipAddress || id}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `authorized_ips/${id}`);
+  }
+}
+
+export async function deleteAuthorizedIp(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  ipLabel: string
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    await deleteDoc(doc(db, 'authorized_ips', id));
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'DELETE_AUTHORIZED_IP',
+      'authorized_ips',
+      id,
+      `Deleted IP authorization entry ${ipLabel}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `authorized_ips/${id}`);
+  }
+}
+
+export async function recordIpAccessLog(
+  ownerId: string,
+  payload: Omit<IpAccessLogRecord, 'id' | 'ownerId' | 'createdAt'>
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    const body: Record<string, unknown> = {
+      ownerId,
+      ipAddress: (payload.ipAddress || 'unknown').slice(0, 64),
+      ipVersion: payload.ipVersion || 'UNKNOWN',
+      actorEmail: (payload.actorEmail || 'unknown').slice(0, 160),
+      outcome: payload.outcome,
+      reason: payload.reason.slice(0, 300),
+      recordedAt: payload.recordedAt || new Date().toISOString(),
+      createdAt: serverTimestamp(),
+    };
+    if (payload.accountCode) body.accountCode = payload.accountCode.slice(0, 60);
+    await addDoc(collection(db, 'ip_access_logs'), body);
+  } catch (err) {
+    console.warn('Non-fatal ip_access_logs write skipped:', err);
+  }
+}
+
+export async function saveEncryptedCredentialEnvelope(
+  ownerId: string,
+  payload: Omit<EncryptedCredentialRecord, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  try {
+    const docRef = await addDoc(collection(db, 'account_credentials'), {
+      ownerId,
+      credentialType: payload.credentialType,
+      accountLabel: payload.accountLabel.slice(0, 160),
+      ciphertext: payload.ciphertext,
+      iv: payload.iv,
+      authTag: payload.authTag,
+      algorithm: payload.algorithm,
+      keyVersion: payload.keyVersion,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return docRef.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'account_credentials');
+  }
+}
+
+export async function getEncryptedCredentialEnvelope(id: string): Promise<EncryptedCredentialRecord | null> {
+  assertAuthorizedAdmin();
+  try {
+    const snap = await getDoc(doc(db, 'account_credentials', id));
+    if (!snap.exists()) return null;
+    return {
+      id: snap.id,
+      ...(snap.data() as Omit<EncryptedCredentialRecord, 'id'>),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `account_credentials/${id}`);
+  }
+}
+
+export async function createAutomationWorkflow(
+  ownerId: string,
+  actorEmail: string,
+  payload: Omit<AutomationWorkflow, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  try {
+    const docBody: Record<string, unknown> = {
+      ownerId,
+      workflowName: payload.workflowName.trim().slice(0, 140),
+      accountRef: payload.accountRef.trim().slice(0, 160),
+      platform: payload.platform,
+      trigger: payload.trigger,
+      status: payload.status,
+      progressPercent: Math.max(0, Math.min(100, Math.round(payload.progressPercent))),
+      environment: payload.environment,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.accountId) docBody.accountId = payload.accountId.slice(0, 128);
+    if (payload.gmailAccountId) docBody.gmailAccountId = payload.gmailAccountId.slice(0, 128);
+    if (payload.gmailEmail) docBody.gmailEmail = payload.gmailEmail.slice(0, 160);
+    if (payload.setupStage) docBody.setupStage = payload.setupStage.slice(0, 120);
+    if (payload.startedAt) docBody.startedAt = payload.startedAt.slice(0, 64);
+    if (payload.completedAt) docBody.completedAt = payload.completedAt.slice(0, 64);
+    if (payload.lastActivityAt) docBody.lastActivityAt = payload.lastActivityAt.slice(0, 64);
+    if (payload.executionResult) docBody.executionResult = payload.executionResult.slice(0, 400);
+    if (payload.lastError) docBody.lastError = payload.lastError.slice(0, 500);
+    if (typeof payload.manualCompleted === 'boolean') docBody.manualCompleted = payload.manualCompleted;
+    if (typeof payload.oauthConnected === 'boolean') docBody.oauthConnected = payload.oauthConnected;
+
+    const docRef = await addDoc(collection(db, 'automation_workflows'), docBody);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'CREATE_WORKFLOW',
+      'automation_workflows',
+      docRef.id,
+      `Created ${payload.platform} workflow "${docBody.workflowName}" for ${docBody.accountRef}.`
+    );
+    return docRef.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'automation_workflows');
+  }
+}
+
+export async function updateAutomationWorkflow(
+  id: string,
+  ownerId: string,
+  actorEmail: string,
+  updates: Partial<AutomationWorkflow>
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    const allowed: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.workflowName !== undefined) allowed.workflowName = updates.workflowName.trim().slice(0, 140);
+    if (updates.accountRef !== undefined) allowed.accountRef = updates.accountRef.trim().slice(0, 160);
+    if (updates.accountId !== undefined) {
+      allowed.accountId = updates.accountId ? updates.accountId.slice(0, 128) : deleteField();
+    }
+    if (updates.gmailAccountId !== undefined) {
+      allowed.gmailAccountId = updates.gmailAccountId ? updates.gmailAccountId.slice(0, 128) : deleteField();
+    }
+    if (updates.gmailEmail !== undefined) {
+      allowed.gmailEmail = updates.gmailEmail ? updates.gmailEmail.slice(0, 160) : deleteField();
+    }
+    if (updates.trigger !== undefined) allowed.trigger = updates.trigger;
+    if (updates.status !== undefined) allowed.status = updates.status;
+    if (updates.progressPercent !== undefined) {
+      allowed.progressPercent = Math.max(0, Math.min(100, Math.round(updates.progressPercent)));
+    }
+    if (updates.setupStage !== undefined) {
+      allowed.setupStage = updates.setupStage ? updates.setupStage.slice(0, 120) : deleteField();
+    }
+    if (updates.startedAt !== undefined) {
+      allowed.startedAt = updates.startedAt ? updates.startedAt.slice(0, 64) : deleteField();
+    }
+    if (updates.completedAt !== undefined) {
+      allowed.completedAt = updates.completedAt ? updates.completedAt.slice(0, 64) : deleteField();
+    }
+    if (updates.lastActivityAt !== undefined) {
+      allowed.lastActivityAt = updates.lastActivityAt ? updates.lastActivityAt.slice(0, 64) : deleteField();
+    }
+    if (updates.executionResult !== undefined) {
+      allowed.executionResult = updates.executionResult ? updates.executionResult.slice(0, 400) : deleteField();
+    }
+    if (updates.lastError !== undefined) {
+      allowed.lastError = updates.lastError ? updates.lastError.slice(0, 500) : deleteField();
+    }
+    if (updates.manualCompleted !== undefined) allowed.manualCompleted = Boolean(updates.manualCompleted);
+    if (updates.oauthConnected !== undefined) allowed.oauthConnected = Boolean(updates.oauthConnected);
+
+    await updateDoc(doc(db, 'automation_workflows', id), allowed);
+    await safeRecordAuditLog(
+      ownerId,
+      ownerId,
+      actorEmail,
+      'UPDATE_WORKFLOW',
+      'automation_workflows',
+      id,
+      `Workflow ${id} transitioned to ${updates.status || 'updated'}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `automation_workflows/${id}`);
+  }
+}
+
+export async function deleteAutomationWorkflow(id: string): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    await deleteDoc(doc(db, 'automation_workflows', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `automation_workflows/${id}`);
+  }
+}
+
+export async function recordAutomationExecution(
+  ownerId: string,
+  payload: Omit<AutomationExecution, 'id' | 'ownerId' | 'createdAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  try {
+    const docBody: Record<string, unknown> = {
+      ownerId,
+      workflowId: payload.workflowId.slice(0, 128),
+      workflowName: payload.workflowName.slice(0, 140),
+      accountRef: payload.accountRef.slice(0, 160),
+      platform: payload.platform,
+      trigger: payload.trigger,
+      status: payload.status,
+      summary: payload.summary.slice(0, 500),
+      startedAt: payload.startedAt.slice(0, 64),
+      createdAt: serverTimestamp(),
+    };
+    if (payload.errorMessage) docBody.errorMessage = payload.errorMessage.slice(0, 500);
+    if (payload.actorEmail) docBody.actorEmail = payload.actorEmail.slice(0, 160);
+    if (payload.completedAt) docBody.completedAt = payload.completedAt.slice(0, 64);
+    if (payload.environment) docBody.environment = payload.environment;
+
+    const ref = await addDoc(collection(db, 'automation_executions'), docBody);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'automation_executions');
+  }
+}
+
+export async function recordTokenRevocation(
+  ownerId: string,
+  payload: Omit<TokenRevocationRecord, 'id' | 'ownerId' | 'createdAt'>
+): Promise<string> {
+  assertAuthorizedAdmin();
+  try {
+    const ref = await addDoc(collection(db, 'token_revocations'), {
+      ownerId,
+      tokenId: payload.tokenId.slice(0, 128),
+      tokenLabel: payload.tokenLabel.slice(0, 100),
+      tokenPrefix: payload.tokenPrefix.slice(0, 24),
+      revokedByEmail: payload.revokedByEmail.slice(0, 160),
+      reason: payload.reason.slice(0, 300),
+      revokedAt: payload.revokedAt.slice(0, 64),
+      createdAt: serverTimestamp(),
+    });
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'token_revocations');
+  }
+}
+
+export async function recordTokenUsageLog(
+  ownerId: string,
+  payload: Omit<TokenUsageLogRecord, 'id' | 'ownerId' | 'createdAt'>
+): Promise<void> {
+  assertAuthorizedAdmin();
+  try {
+    const docBody: Record<string, unknown> = {
+      ownerId,
+      tokenId: payload.tokenId.slice(0, 128),
+      tokenLabel: payload.tokenLabel.slice(0, 100),
+      action: payload.action.slice(0, 80),
+      outcome: payload.outcome,
+      actorEmail: payload.actorEmail.slice(0, 160),
+      recordedAt: payload.recordedAt.slice(0, 64),
+      createdAt: serverTimestamp(),
+    };
+    if (payload.scopeChecked) docBody.scopeChecked = payload.scopeChecked.slice(0, 120);
+    if (payload.clientIp) docBody.clientIp = payload.clientIp.slice(0, 64);
+    if (payload.details) docBody.details = payload.details.slice(0, 300);
+
+    await addDoc(collection(db, 'token_usage_logs'), docBody);
+  } catch (err) {
+    console.warn('Non-fatal token_usage_logs write skipped:', err);
+  }
+}
+
