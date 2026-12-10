@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { AccountsView } from './AccountsView.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
+import type { CompleteAccountCreatedResult, CompleteAccountFormInput } from './DashboardView.tsx';
 import { ADMIN_ONLY_ERROR_MESSAGE } from '../lib/accessControl.ts';
 import type { ReplaceDemoSandboxResult } from '../lib/firestoreService.ts';
 import type {
@@ -50,6 +51,7 @@ interface MegaAccountsHubViewProps {
   initialInspectAccountId?: string | null;
   onConsumeInitialInspectAccount?: () => void;
   onNavigate: (section: NavSection) => void;
+  onCreateCompleteAccount?: (input: CompleteAccountFormInput) => Promise<CompleteAccountCreatedResult | void>;
   onCreateAccount: (payload: Omit<AdvertiserAccount, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>) => Promise<string>;
   onUpdateAccount: (id: string, updates: Partial<AdvertiserAccount>) => Promise<void>;
   onDeleteAccount: (id: string, accountCode: string) => Promise<void>;
@@ -100,6 +102,7 @@ export function MegaAccountsHubView({
   initialInspectAccountId,
   onConsumeInitialInspectAccount,
   onNavigate,
+  onCreateCompleteAccount,
   onCreateAccount,
   onUpdateAccount,
   onDeleteAccount,
@@ -306,9 +309,11 @@ export function MegaAccountsHubView({
           locations={locations}
           auditLogs={auditLogs}
           verifications={verifications}
+          authorizedIps={authorizedIps}
           canEdit={canEdit}
           initialInspectAccountId={initialInspectAccountId}
           onConsumeInitialInspectAccount={onConsumeInitialInspectAccount}
+          onCreateCompleteAccount={onCreateCompleteAccount}
           onCreateAccount={onCreateAccount}
           onUpdateAccount={onUpdateAccount}
           onDeleteAccount={onDeleteAccount}

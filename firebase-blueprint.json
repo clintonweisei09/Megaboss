@@ -53,6 +53,7 @@
         "profilePhotoUrl": { "type": "string", "maxLength": 200000 },
         "notes": { "type": "string", "maxLength": 1000 },
         "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "megaCredentialId": { "type": "string", "maxLength": 128 },
         "gmailAccountId": { "type": "string", "maxLength": 128 },
         "gmailProvider": { "type": "string", "maxLength": 80 },
         "gmailEmail": { "type": "string", "maxLength": 160 },

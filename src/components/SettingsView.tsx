@@ -37,6 +37,7 @@ interface SettingsViewProps {
   isSuperAdmin: boolean;
   theme: 'light' | 'dark';
   clientIp?: string;
+  clientCountryCode?: string;
   enforcementMode?: 'MONITOR' | 'ENFORCE';
   vaultStatus?: {
     configured: boolean;
@@ -78,6 +79,7 @@ export function SettingsView({
   isSuperAdmin,
   theme,
   clientIp,
+  clientCountryCode = 'US',
   enforcementMode = 'MONITOR',
   vaultStatus,
   gmailOAuthConnected = false,
@@ -226,8 +228,8 @@ export function SettingsView({
             <strong>
               {enforcementMode === 'ENFORCE' ? 'Strict Allowlist Enforcement' : 'Monitor & Audit Only'}
             </strong>
-            {clientIp ? ` (Observed session IP: ${clientIp})` : ''}. Register your current IP in Proxy / IP before
-            enabling strict lock.
+            {clientIp ? ` (Observed session IP: ${clientIp} · Country: ${clientCountryCode})` : ''}. US Residents
+            Only geo-check is active; enabling strict lock automatically authorizes your active US session IP.
           </p>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -248,6 +250,12 @@ export function SettingsView({
                   setSwitchingIpMode(true);
                   try {
                     await onChangeEnforcementMode(enforcementMode === 'ENFORCE' ? 'MONITOR' : 'ENFORCE');
+                  } catch (err) {
+                    onNotify(
+                      'Policy Update Failed',
+                      err instanceof Error ? err.message : 'Unable to update IP restriction policy.',
+                      'error'
+                    );
                   } finally {
                     setSwitchingIpMode(false);
                   }

@@ -5,7 +5,7 @@ import { AlertTriangle, Check, Copy, ExternalLink, Lock, ShieldAlert, X } from '
 import firebaseConfig from '../firebase-applet-config.json';
 import firestoreRulesSource from '../firestore.rules?raw';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
-import { AuthGateScreen } from './components/GoogleSignInButton.tsx';
+import { AuthGateScreen, type AuthGeoStatus } from './components/GoogleSignInButton.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { ToastContainer, type ToastMessage } from './components/ToastContainer.tsx';
@@ -14,6 +14,7 @@ import {
   DashboardView,
   type CompleteAccountCreatedResult,
   type CompleteAccountFormInput,
+  type DashboardImportResult,
 } from './components/DashboardView.tsx';
 import { GmailAccountsView } from './components/GmailAccountsView.tsx';
 import { MegaAccountsHubView } from './components/MegaAccountsHubView.tsx';
@@ -89,8 +90,29 @@ import {
   updateUserRole,
   updateVerificationRecord,
 } from './lib/firestoreService.ts';
-import { buildStarterWomenSeekMenAd, filterByEnvironment } from './lib/csvUtils.ts';
-import { apiFetch, apiFetchRaw, isApiBackendConfigured } from './lib/apiClient.ts';
+import {
+  buildStarterWomenSeekMenAd,
+  filterByEnvironment,
+  type DashboardImportRow,
+} from './lib/csvUtils.ts';
+import { getCitiesByState, getStateByCode } from './data/usLocations.ts';
+import {
+  allocateUniqueProxyAssignment,
+  findProxyOrIpConflict,
+  validateClientIpAddress,
+} from './lib/ipValidation.ts';
+import {
+  apiFetch,
+  apiFetchRaw,
+  isApiBackendConfigured,
+  isBackendUnavailableError,
+} from './lib/apiClient.ts';
+import {
+  generateClientProfileToken,
+  isBrowserVaultKeyVersion,
+  revealWithBrowserVault,
+  sealWithBrowserVault,
+} from './lib/clientCredentialVault.ts';
 import {
   collectSecurityAlerts,
   loadSecurityAlertPrefs,
@@ -143,6 +165,10 @@ interface VaultStatusState {
 interface IpContextState {
   clientIp: string;
   ipVersion: 'IPv4' | 'IPv6' | 'UNKNOWN';
+  countryCode?: string;
+  region?: string;
+  city?: string;
+  isUsResident?: boolean;
   enforcementMode: 'MONITOR' | 'ENFORCE';
   isAllowlisted: boolean;
   logs: IpAccessLogRecord[];
@@ -181,15 +207,24 @@ function MegaManagerShell() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
+  const [geoStatus, setGeoStatus] = useState<AuthGeoStatus>(() => ({
+    loading: isApiBackendConfigured(),
+    isUsResident: true,
+  }));
+
   const [ipContext, setIpContext] = useState<IpContextState>({
     clientIp: '',
     ipVersion: 'UNKNOWN',
+    countryCode: 'US',
+    isUsResident: true,
     enforcementMode: 'MONITOR',
     isAllowlisted: false,
     logs: [],
     vaultStatus: null,
   });
   const [ipBlockedState, setIpBlockedState] = useState<{
+    code?: string;
+    countryCode?: string;
     clientIp: string;
     ipVersion: string;
     reason: string;
@@ -348,12 +383,59 @@ function MegaManagerShell() {
     };
   }, []);
 
+  // Pre-auth US-Residents-Only Geo-IP check
+  useEffect(() => {
+    if (!isApiBackendConfigured()) {
+      setGeoStatus({ loading: false, isUsResident: true, countryCode: 'US' });
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/ip-auth/geo-check')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            clientIp?: string;
+            countryCode?: string;
+            region?: string;
+            city?: string;
+            isUsResident?: boolean;
+            reason?: string;
+          } | null
+        ) => {
+          if (cancelled || !data) {
+            if (!cancelled) setGeoStatus({ loading: false, isUsResident: true });
+            return;
+          }
+          setGeoStatus({
+            loading: false,
+            clientIp: data.clientIp,
+            countryCode: data.countryCode,
+            region: data.region,
+            city: data.city,
+            isUsResident: data.isUsResident !== false,
+            reason: data.reason,
+          });
+        }
+      )
+      .catch(() => {
+        if (!cancelled) setGeoStatus({ loading: false, isUsResident: true });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const refreshIpContext = useCallback(async () => {
     if (!isApiBackendConfigured() || !user) return;
     try {
       const res = await apiFetchRaw<{
         clientIp: string;
         ipVersion: 'IPv4' | 'IPv6' | 'UNKNOWN';
+        countryCode?: string;
+        region?: string;
+        city?: string;
+        isUsResident?: boolean;
         enforcementMode: 'MONITOR' | 'ENFORCE';
         isAllowlisted: boolean;
         logs: IpAccessLogRecord[];
@@ -364,6 +446,10 @@ function MegaManagerShell() {
         setIpContext({
           clientIp: res.data.clientIp || '',
           ipVersion: res.data.ipVersion || 'UNKNOWN',
+          countryCode: res.data.countryCode || 'US',
+          region: res.data.region || '',
+          city: res.data.city || '',
+          isUsResident: res.data.isUsResident !== false,
           enforcementMode: res.data.enforcementMode || 'MONITOR',
           isAllowlisted: Boolean(res.data.isAllowlisted),
           logs: Array.isArray(res.data.logs) ? res.data.logs : [],
@@ -401,6 +487,7 @@ function MegaManagerShell() {
               apiFetchRaw<{
                 allowed: boolean;
                 code?: string;
+                countryCode?: string;
                 clientIp?: string;
                 ipVersion?: string;
                 reason?: string;
@@ -409,6 +496,10 @@ function MegaManagerShell() {
               apiFetchRaw<{
                 clientIp: string;
                 ipVersion: 'IPv4' | 'IPv6' | 'UNKNOWN';
+                countryCode?: string;
+                region?: string;
+                city?: string;
+                isUsResident?: boolean;
                 enforcementMode: 'MONITOR' | 'ENFORCE';
                 isAllowlisted: boolean;
                 logs: IpAccessLogRecord[];
@@ -431,6 +522,10 @@ function MegaManagerShell() {
               setIpContext({
                 clientIp: ipCtxRes.data.clientIp || '',
                 ipVersion: ipCtxRes.data.ipVersion || 'UNKNOWN',
+                countryCode: ipCtxRes.data.countryCode || 'US',
+                region: ipCtxRes.data.region || '',
+                city: ipCtxRes.data.city || '',
+                isUsResident: ipCtxRes.data.isUsResident !== false,
                 enforcementMode: ipCtxRes.data.enforcementMode || 'MONITOR',
                 isAllowlisted: Boolean(ipCtxRes.data.isAllowlisted),
                 logs: Array.isArray(ipCtxRes.data.logs) ? ipCtxRes.data.logs : [],
@@ -438,8 +533,14 @@ function MegaManagerShell() {
               });
             }
 
-            if (ipVerifyRes.httpStatus === 403 && ipVerifyRes.data?.code === 'IP_NOT_AUTHORIZED') {
+            if (
+              ipVerifyRes.httpStatus === 403 &&
+              (ipVerifyRes.data?.code === 'IP_NOT_AUTHORIZED' ||
+                ipVerifyRes.data?.code === 'US_RESIDENTS_ONLY')
+            ) {
               setIpBlockedState({
+                code: ipVerifyRes.data.code,
+                countryCode: ipVerifyRes.data.countryCode,
                 clientIp: ipVerifyRes.data.clientIp || 'Unknown',
                 ipVersion: ipVerifyRes.data.ipVersion || 'UNKNOWN',
                 reason:
@@ -789,7 +890,7 @@ function MegaManagerShell() {
     [ensureAdminOrWarn]
   );
 
-  // Encrypted Credential Seal & Reveal Helpers
+  // Encrypted Credential Seal & Reveal Helpers (with WebCrypto AES-256-GCM fallback if Express API is offline/HTML)
   const sealAndSaveCredential = useCallback(
     async (
       credentialType: 'GMAIL' | 'US_MAIL' | 'MEGA',
@@ -797,16 +898,36 @@ function MegaManagerShell() {
       plaintext: string
     ): Promise<string> => {
       if (!user) throw new Error('Sign in required.');
-      const sealed = await apiFetch<{
+      let sealed: {
         ciphertext: string;
         iv: string;
         authTag: string;
         algorithm: 'aes-256-gcm';
         keyVersion: string;
-      }>('/api/credentials/seal', {
-        method: 'POST',
-        body: JSON.stringify({ plaintext }),
-      });
+      };
+
+      if (isApiBackendConfigured()) {
+        try {
+          sealed = await apiFetch<{
+            ciphertext: string;
+            iv: string;
+            authTag: string;
+            algorithm: 'aes-256-gcm';
+            keyVersion: string;
+          }>('/api/credentials/seal', {
+            method: 'POST',
+            body: JSON.stringify({ plaintext }),
+          });
+        } catch (err) {
+          if (!isBackendUnavailableError(err)) {
+            throw err;
+          }
+          sealed = await sealWithBrowserVault(user.uid, plaintext);
+        }
+      } else {
+        sealed = await sealWithBrowserVault(user.uid, plaintext);
+      }
+
       return saveEncryptedCredentialEnvelope(user.uid, {
         credentialType,
         accountLabel,
@@ -820,27 +941,120 @@ function MegaManagerShell() {
     [user]
   );
 
+  const registerIpAllowlistWithFallback = useCallback(
+    async (payload: {
+      id?: string;
+      ipAddress: string;
+      proxyLabel: string;
+      proxyReference?: string;
+      associatedAccountId?: string;
+      associatedAccountLabel?: string;
+      associatedGmailId?: string;
+      associatedGmailEmail?: string;
+      connectionStatus?: 'ONLINE' | 'OFFLINE' | 'DEGRADED' | 'UNKNOWN';
+      status?: 'ACTIVE' | 'REVOKED' | 'BLOCKED';
+      enforceLoginRestriction?: boolean;
+      confirmSuspectIpOverride?: boolean;
+    }): Promise<{ id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' }> => {
+      const localCheck = validateClientIpAddress(payload.ipAddress, {
+        allowSuspectOverride: payload.confirmSuspectIpOverride,
+      });
+      if (!localCheck.valid || localCheck.version === 'UNKNOWN') {
+        throw new Error(localCheck.error || 'Enter a valid IPv4 or IPv6 address before saving.');
+      }
+
+      if (isApiBackendConfigured()) {
+        try {
+          const serverRes = await apiFetch<{
+            entry: { id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' };
+          }>('/api/ip-auth/allowlist', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          return serverRes.entry;
+        } catch (err) {
+          if (!isBackendUnavailableError(err)) {
+            throw err;
+          }
+        }
+      }
+
+      return {
+        id: payload.id || `local-${Date.now()}`,
+        ipAddress: localCheck.normalized,
+        ipVersion: localCheck.version,
+      };
+    },
+    []
+  );
+
+  const generateProfileTokenWithFallback = useCallback(async () => {
+    if (isApiBackendConfigured()) {
+      try {
+        return await apiFetch<{
+          tokenPrefix: string;
+          tokenHash: string;
+          plaintextTokenOnce: string;
+          expiresAt: string;
+          expirationType: 'NEVER_EXPIRES';
+          neverExpires: boolean;
+          validityDays: null;
+          scopes: string[];
+          rateLimitPerMin: number;
+        }>('/api/tokens/generate', {
+          method: 'POST',
+          body: JSON.stringify({
+            expirationType: 'NEVER_EXPIRES',
+            neverExpires: true,
+            scopes: ['profile:tokens', 'ad:women_seek_men', 'gmail:oauth'],
+            rateLimitPerMin: 60,
+          }),
+        });
+      } catch (err) {
+        if (!isBackendUnavailableError(err)) {
+          console.warn('Optional profile token generation failed, using local SHA-256 fallback:', err);
+        }
+      }
+    }
+    return generateClientProfileToken({
+      scopes: ['profile:tokens', 'ad:women_seek_men', 'gmail:oauth'],
+      rateLimitPerMin: 60,
+    });
+  }, []);
+
   const handleRevealCredential = useCallback(
     async (credentialId: string): Promise<string> => {
-      if (!ensureAdminOrWarn()) {
+      if (!ensureAdminOrWarn() || !user) {
         throw new Error(ADMIN_ONLY_ERROR_MESSAGE);
       }
       const envelope = await getEncryptedCredentialEnvelope(credentialId);
       if (!envelope) {
         throw new Error('Encrypted credential record was not found.');
       }
-      const res = await apiFetch<{ plaintext: string }>('/api/credentials/reveal', {
-        method: 'POST',
-        body: JSON.stringify({
-          ciphertext: envelope.ciphertext,
-          iv: envelope.iv,
-          authTag: envelope.authTag,
-          algorithm: envelope.algorithm,
-        }),
-      });
-      return res.plaintext;
+      if (isBrowserVaultKeyVersion(envelope.keyVersion)) {
+        return revealWithBrowserVault(user.uid, envelope);
+      }
+      try {
+        const res = await apiFetch<{ plaintext: string }>('/api/credentials/reveal', {
+          method: 'POST',
+          body: JSON.stringify({
+            ciphertext: envelope.ciphertext,
+            iv: envelope.iv,
+            authTag: envelope.authTag,
+            algorithm: envelope.algorithm,
+          }),
+        });
+        return res.plaintext;
+      } catch (err) {
+        if (isBackendUnavailableError(err)) {
+          throw new Error(
+            'This password was encrypted by the Express server vault, which is currently unreachable. Edit or Set a new password in this browser.'
+          );
+        }
+        throw err;
+      }
     },
-    [ensureAdminOrWarn]
+    [ensureAdminOrWarn, user]
   );
 
   // Linked Complete Account CRUD from Dashboard
@@ -851,6 +1065,29 @@ function MegaManagerShell() {
         const gmailEmail = input.gmailEmail.trim();
         const usMailEmail = input.usMailEmail.trim();
         const ipAddr = input.assignedIpAddress.trim().toLowerCase();
+        const proxyRef = input.proxyReference?.trim() || '';
+
+        const conflictCheck = findProxyOrIpConflict({
+          ipAddress: ipAddr,
+          proxyReference: proxyRef,
+          currentEmail: gmailEmail,
+          existingAccounts: accounts,
+          existingIps: authorizedIps,
+        });
+        if (conflictCheck.conflict) {
+          throw new Error(
+            conflictCheck.message || 'Each email and account must use a unique proxy IP and Proxy Number.'
+          );
+        }
+
+        let megaCredId: string | undefined;
+        if (input.megaPassword?.trim()) {
+          megaCredId = await sealAndSaveCredential(
+            'MEGA',
+            input.accountCode.trim() || input.advertiserName.trim(),
+            input.megaPassword.trim()
+          );
+        }
 
         let gmailCredId: string | undefined;
         if (input.gmailPassword?.trim()) {
@@ -873,27 +1110,28 @@ function MegaManagerShell() {
           if (existingIp) {
             assignedIpId = existingIp.id;
             resolvedIpAddress = existingIp.ipAddress;
-          } else {
-            const serverRes = await apiFetch<{
-              entry: { id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' };
-            }>('/api/ip-auth/allowlist', {
-              method: 'POST',
-              body: JSON.stringify({
-                ipAddress: ipAddr,
-                proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} IP`,
-                proxyReference: input.proxyReference?.trim() || undefined,
-                associatedAccountLabel: `${input.advertiserName} (${input.accountCode})`,
-                associatedGmailEmail: gmailEmail,
-                status: 'ACTIVE',
-                enforceLoginRestriction: input.ipRestrictionEnabled,
-              }),
+            await updateAuthorizedIp(existingIp.id, user.uid, userEmail, {
+              ipAddress: existingIp.ipAddress,
+              proxyReference: proxyRef || existingIp.proxyReference || '',
+              associatedAccountLabel: `${input.advertiserName} (${input.accountCode})`,
+              associatedGmailEmail: gmailEmail,
             });
-            resolvedIpAddress = serverRes.entry.ipAddress;
+          } else {
+            const registeredIp = await registerIpAllowlistWithFallback({
+              ipAddress: ipAddr,
+              proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} Proxy`,
+              proxyReference: proxyRef || undefined,
+              associatedAccountLabel: `${input.advertiserName} (${input.accountCode})`,
+              associatedGmailEmail: gmailEmail,
+              status: 'ACTIVE',
+              enforceLoginRestriction: input.ipRestrictionEnabled,
+            });
+            resolvedIpAddress = registeredIp.ipAddress;
             assignedIpId = await createAuthorizedIp(user.uid, userEmail, {
-              ipAddress: serverRes.entry.ipAddress,
-              ipVersion: serverRes.entry.ipVersion,
-              proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} IP`,
-              proxyReference: input.proxyReference?.trim() || undefined,
+              ipAddress: registeredIp.ipAddress,
+              ipVersion: registeredIp.ipVersion,
+              proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} Proxy`,
+              proxyReference: proxyRef || undefined,
               associatedAccountLabel: `${input.advertiserName} (${input.accountCode})`,
               associatedGmailEmail: gmailEmail,
               connectionStatus: 'ONLINE',
@@ -975,26 +1213,17 @@ function MegaManagerShell() {
               rateLimitPerMin: number;
             }
           | null = null;
-        if (isApiBackendConfigured()) {
-          try {
-            generatedToken = await apiFetch('/api/tokens/generate', {
-              method: 'POST',
-              body: JSON.stringify({
-                expirationType: 'NEVER_EXPIRES',
-                neverExpires: true,
-                scopes: ['profile:tokens', 'ad:women_seek_men', 'gmail:oauth'],
-                rateLimitPerMin: 60,
-              }),
-            });
-          } catch (tokenErr) {
-            console.warn('Optional profile token generation failed:', tokenErr);
-          }
+        try {
+          generatedToken = await generateProfileTokenWithFallback();
+        } catch (tokenErr) {
+          console.warn('Optional profile token generation failed:', tokenErr);
         }
 
         const megaAccountId = await createAdvertiserAccount(user.uid, userEmail, {
           accountCode: input.accountCode,
           advertiserName: input.advertiserName,
           businessIdentifier: input.businessIdentifier,
+          megaCredentialId: megaCredId,
           email: gmailEmail,
           status: input.status,
           verificationStatus: input.status === 'ACTIVE' ? 'VERIFIED_MANUAL' : 'PENDING_CONFIRMATION',
@@ -1002,7 +1231,10 @@ function MegaManagerShell() {
           primaryState: input.primaryState,
           primaryCity: input.primaryCity,
           targetZip: input.targetZip,
-          mobileNumber: input.mobileNumber || undefined,
+          ...(input.mobileNumber ? { mobileNumber: input.mobileNumber } : {}),
+          ...(input.age !== undefined ? { age: input.age } : {}),
+          ...(input.profilePhotoUrl ? { profilePhotoUrl: input.profilePhotoUrl } : {}),
+          ...(input.tokenBalance !== undefined ? { tokenBalance: input.tokenBalance } : {}),
           environment: input.environment,
           notes: input.notes,
           profileTokenPrefix: generatedToken?.tokenPrefix,
@@ -1015,7 +1247,7 @@ function MegaManagerShell() {
           usMailCredentialId: usMailCredId,
           assignedIpId,
           assignedIpAddress: resolvedIpAddress,
-          proxyReference: input.proxyReference?.trim() || undefined,
+          proxyReference: proxyRef || undefined,
           ipRestrictionEnabled: input.ipRestrictionEnabled,
         });
 
@@ -1039,19 +1271,47 @@ function MegaManagerShell() {
         }
 
         // Automatically post starter WOMEN SEEK MEN advertisement & obtain Ad ID
-        const starterAdId = await createAdvertisement(
-          user.uid,
-          userEmail,
-          buildStarterWomenSeekMenAd({
-            accountId: megaAccountId,
-            accountCode: input.accountCode,
-            advertiserName: input.advertiserName,
-            primaryCity: input.primaryCity,
-            primaryState: input.primaryState,
-            targetZip: input.targetZip,
-            environment: input.environment,
-          })
-        );
+        let starterAdId: string | undefined;
+        if (input.autoPostWomenSeekMen !== false) {
+          starterAdId = await createAdvertisement(
+            user.uid,
+            userEmail,
+            buildStarterWomenSeekMenAd({
+              accountId: megaAccountId,
+              accountCode: input.accountCode,
+              advertiserName: input.advertiserName,
+              primaryCity: input.primaryCity,
+              primaryState: input.primaryState,
+              targetZip: input.targetZip,
+              environment: input.environment,
+            })
+          );
+        }
+
+        // Persist US city/state/ZIP targeting record when a starter ad was created
+        if (starterAdId) {
+          try {
+            const stateMeta = getStateByCode(input.primaryState);
+            const cityMeta = getCitiesByState(input.primaryState).find(
+              (c) => c.name.toLowerCase() === input.primaryCity.trim().toLowerCase()
+            );
+            await createAdLocation(user.uid, userEmail, {
+              campaignName: `${input.advertiserName} (${input.accountCode})`,
+              adId: starterAdId,
+              accountId: megaAccountId,
+              stateCode: (input.primaryState || 'NY').toUpperCase(),
+              stateName: (stateMeta?.name || input.primaryState || 'New York').slice(0, 60),
+              city: input.primaryCity || cityMeta?.name || 'New York City',
+              zipCode: input.targetZip || cityMeta?.zipCodes[0] || '10019',
+              lat: cityMeta?.lat ?? stateMeta?.lat ?? 40.7128,
+              lng: cityMeta?.lng ?? stateMeta?.lng ?? -74.006,
+              status: 'ACTIVE',
+              environment: input.environment,
+            });
+          } catch (locErr) {
+            console.warn('Optional US target location creation skipped:', locErr);
+          }
+        }
 
         // Cross-link new Mega ID back to Gmail/US Mail/IP records
         if (gmailAccountId) {
@@ -1063,6 +1323,14 @@ function MegaManagerShell() {
         if (usMailAccountId) {
           await updateUsMailAccount(usMailAccountId, user.uid, userEmail, {
             linkedMegaAccountId: megaAccountId,
+          });
+        }
+        if (assignedIpId) {
+          await updateAuthorizedIp(assignedIpId, user.uid, userEmail, {
+            associatedAccountId: megaAccountId,
+            associatedAccountLabel: `${input.advertiserName} (${input.accountCode})`,
+            associatedGmailId: gmailAccountId || '',
+            associatedGmailEmail: gmailEmail,
           });
         }
         await refreshIpContext();
@@ -1080,11 +1348,14 @@ function MegaManagerShell() {
     [
       user,
       userEmail,
+      accounts,
       authorizedIps,
       gmailAccounts,
       usMailAccounts,
       runAdminMutation,
       sealAndSaveCredential,
+      registerIpAllowlistWithFallback,
+      generateProfileTokenWithFallback,
       registerEphemeralToken,
       refreshIpContext,
     ]
@@ -1097,6 +1368,30 @@ function MegaManagerShell() {
         const gmailEmail = input.gmailEmail.trim();
         const usMailEmail = input.usMailEmail.trim();
         const ipAddr = input.assignedIpAddress.trim().toLowerCase();
+        const proxyRef = input.proxyReference?.trim() || '';
+
+        const conflictCheck = findProxyOrIpConflict({
+          ipAddress: ipAddr,
+          proxyReference: proxyRef,
+          currentAccountId: account.id,
+          currentEmail: gmailEmail,
+          existingAccounts: accounts,
+          existingIps: authorizedIps,
+        });
+        if (conflictCheck.conflict) {
+          throw new Error(
+            conflictCheck.message || 'Each email and account must use a unique proxy IP and Proxy Number.'
+          );
+        }
+
+        let megaCredId = account.megaCredentialId;
+        if (input.megaPassword?.trim()) {
+          megaCredId = await sealAndSaveCredential(
+            'MEGA',
+            account.accountCode || input.advertiserName.trim(),
+            input.megaPassword.trim()
+          );
+        }
 
         let gmailCredId = account.gmailCredentialId;
         if (input.gmailPassword?.trim()) {
@@ -1119,28 +1414,30 @@ function MegaManagerShell() {
           if (existingIp) {
             assignedIpId = existingIp.id;
             resolvedIpAddress = existingIp.ipAddress;
-          } else {
-            const serverRes = await apiFetch<{
-              entry: { id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' };
-            }>('/api/ip-auth/allowlist', {
-              method: 'POST',
-              body: JSON.stringify({
-                ipAddress: ipAddr,
-                proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} IP`,
-                proxyReference: input.proxyReference?.trim() || undefined,
-                associatedAccountId: account.id,
-                associatedAccountLabel: `${input.advertiserName} (${account.accountCode})`,
-                associatedGmailEmail: gmailEmail,
-                status: 'ACTIVE',
-                enforceLoginRestriction: input.ipRestrictionEnabled,
-              }),
+            await updateAuthorizedIp(existingIp.id, user.uid, userEmail, {
+              ipAddress: existingIp.ipAddress,
+              proxyReference: proxyRef || existingIp.proxyReference || '',
+              associatedAccountId: account.id,
+              associatedAccountLabel: `${input.advertiserName} (${account.accountCode})`,
+              associatedGmailEmail: gmailEmail,
             });
-            resolvedIpAddress = serverRes.entry.ipAddress;
+          } else {
+            const registeredIp = await registerIpAllowlistWithFallback({
+              ipAddress: ipAddr,
+              proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} Proxy`,
+              proxyReference: proxyRef || undefined,
+              associatedAccountId: account.id,
+              associatedAccountLabel: `${input.advertiserName} (${account.accountCode})`,
+              associatedGmailEmail: gmailEmail,
+              status: 'ACTIVE',
+              enforceLoginRestriction: input.ipRestrictionEnabled,
+            });
+            resolvedIpAddress = registeredIp.ipAddress;
             assignedIpId = await createAuthorizedIp(user.uid, userEmail, {
-              ipAddress: serverRes.entry.ipAddress,
-              ipVersion: serverRes.entry.ipVersion,
-              proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} IP`,
-              proxyReference: input.proxyReference?.trim() || undefined,
+              ipAddress: registeredIp.ipAddress,
+              ipVersion: registeredIp.ipVersion,
+              proxyLabel: input.ipProxyLabel?.trim() || `${input.advertiserName} Proxy`,
+              proxyReference: proxyRef || undefined,
               associatedAccountId: account.id,
               associatedAccountLabel: `${input.advertiserName} (${account.accountCode})`,
               associatedGmailEmail: gmailEmail,
@@ -1239,10 +1536,37 @@ function MegaManagerShell() {
           usMailAccountId = '';
         }
 
+        // Release any previous IP/proxy record if it was reassigned or cleared
+        const staleIps = authorizedIps.filter(
+          (ip) =>
+            (ip.id === account.assignedIpId || ip.associatedAccountId === account.id) &&
+            ip.id !== (assignedIpId || '')
+        );
+        for (const staleIp of staleIps) {
+          await updateAuthorizedIp(staleIp.id, user.uid, userEmail, {
+            associatedAccountId: '',
+            associatedAccountLabel: '',
+            associatedGmailId: '',
+            associatedGmailEmail: '',
+          });
+        }
+
+        if (account.gmailAccountId && account.gmailAccountId !== gmailAccountId) {
+          await updateGmailAccount(account.gmailAccountId, user.uid, userEmail, {
+            linkedMegaAccountId: '',
+          });
+        }
+        if (account.usMailAccountId && account.usMailAccountId !== usMailAccountId) {
+          await updateUsMailAccount(account.usMailAccountId, user.uid, userEmail, {
+            linkedMegaAccountId: '',
+          });
+        }
+
         await updateAdvertiserAccount(account.id, user.uid, userEmail, {
           accountCode: account.accountCode,
           advertiserName: input.advertiserName,
           businessIdentifier: input.businessIdentifier,
+          megaCredentialId: megaCredId || '',
           email: gmailEmail,
           status: input.status,
           primaryState: input.primaryState,
@@ -1260,7 +1584,7 @@ function MegaManagerShell() {
           usMailCredentialId: usMailCredId || '',
           assignedIpId: assignedIpId || '',
           assignedIpAddress: resolvedIpAddress || '',
-          proxyReference: input.proxyReference?.trim() || '',
+          proxyReference: proxyRef,
           ipRestrictionEnabled: input.ipRestrictionEnabled,
         });
         await refreshIpContext();
@@ -1269,11 +1593,412 @@ function MegaManagerShell() {
     [
       user,
       userEmail,
+      accounts,
       authorizedIps,
       gmailAccounts,
       usMailAccounts,
       runAdminMutation,
       sealAndSaveCredential,
+      registerIpAllowlistWithFallback,
+      refreshIpContext,
+    ]
+  );
+
+  const handleQuickSetAccountPassword = useCallback(
+    async (account: AdvertiserAccount, kind: 'GMAIL' | 'US_MAIL' | 'MEGA', plaintext: string) => {
+      if (!user) return;
+      await runAdminMutation(async () => {
+        const cleanPass = plaintext.trim();
+        if (cleanPass.length < 4) {
+          throw new Error('Password must be at least 4 characters.');
+        }
+        if (kind === 'MEGA') {
+          const megaLabel = `${account.advertiserName} (${account.accountCode})`.trim();
+          const credId = await sealAndSaveCredential('MEGA', megaLabel, cleanPass);
+          await updateAdvertiserAccount(account.id, user.uid, userEmail, {
+            megaCredentialId: credId,
+          });
+        } else if (kind === 'GMAIL') {
+          const gmailLabel = (account.gmailEmail || account.email).trim();
+          const credId = await sealAndSaveCredential('GMAIL', gmailLabel, cleanPass);
+          await updateAdvertiserAccount(account.id, user.uid, userEmail, {
+            gmailCredentialId: credId,
+          });
+          if (account.gmailAccountId) {
+            await updateGmailAccount(account.gmailAccountId, user.uid, userEmail, {
+              credentialId: credId,
+            });
+          }
+        } else {
+          const usMailLabel = (
+            account.usMailEmail ||
+            `${(account.gmailEmail || account.email).split('@')[0]}@usmail.com`
+          ).trim();
+          const credId = await sealAndSaveCredential('US_MAIL', usMailLabel, cleanPass);
+          let usMailId = account.usMailAccountId;
+          if (!usMailId) {
+            usMailId = await createUsMailAccount(user.uid, userEmail, {
+              email: usMailLabel,
+              provider: 'usmail.com',
+              status: 'ACTIVE',
+              credentialId: credId,
+              linkedGmailId: account.gmailAccountId,
+              linkedMegaAccountId: account.id,
+              assignedIpId: account.assignedIpId,
+            });
+          } else {
+            await updateUsMailAccount(usMailId, user.uid, userEmail, {
+              credentialId: credId,
+            });
+          }
+          await updateAdvertiserAccount(account.id, user.uid, userEmail, {
+            usMailAccountId: usMailId,
+            usMailEmail: usMailLabel,
+            usMailCredentialId: credId,
+          });
+        }
+      });
+    },
+    [user, userEmail, runAdminMutation, sealAndSaveCredential]
+  );
+
+  const handleImportDashboardAccounts = useCallback(
+    async (
+      rows: DashboardImportRow[],
+      options: { autoAssignUniqueProxies: boolean; sealProvidedPasswords: boolean }
+    ): Promise<DashboardImportResult> => {
+      if (!user) {
+        return { importedCount: 0, skipped: [], createdSummaries: [] };
+      }
+      return runAdminMutation(async () => {
+        const workingAccounts = accounts.map((a) => ({ ...a }));
+        const workingIps = authorizedIps.map((ip) => ({ ...ip }));
+        const existingEmailSet = new Set(
+          workingAccounts
+            .filter((a) => !a.archived)
+            .map((a) => (a.gmailEmail || a.email || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const usedCodes = new Set(
+          workingAccounts.map((a) => a.accountCode.trim().toLowerCase()).filter(Boolean)
+        );
+
+        const skipped: Array<{ email: string; reason: string }> = [];
+        const createdSummaries: CompleteAccountCreatedResult[] = [];
+
+        for (let idx = 0; idx < rows.length; idx += 1) {
+          const row = rows[idx];
+          const gmailEmail = row.gmailEmail.trim();
+          const lowerEmail = gmailEmail.toLowerCase();
+
+          if (existingEmailSet.has(lowerEmail)) {
+            skipped.push({
+              email: gmailEmail,
+              reason: 'An account with this Gmail already exists on the Dashboard.',
+            });
+            continue;
+          }
+
+          let candidateCode = row.accountCode.trim();
+          if (usedCodes.has(candidateCode.toLowerCase())) {
+            candidateCode = `${candidateCode.slice(0, 32)}-${String(Date.now()).slice(-4)}-${idx + 1}`;
+          }
+          usedCodes.add(candidateCode.toLowerCase());
+
+          let chosenIp = (row.assignedIpAddress || '').trim();
+          let chosenProxyRef = (row.proxyReference || '').trim();
+
+          if (chosenIp) {
+            const check = validateClientIpAddress(chosenIp);
+            if (!check.valid) {
+              if (options.autoAssignUniqueProxies) {
+                chosenIp = '';
+              } else {
+                skipped.push({ email: gmailEmail, reason: check.error || 'Invalid IP address.' });
+                continue;
+              }
+            } else {
+              chosenIp = check.normalized;
+            }
+          }
+
+          if (chosenIp || chosenProxyRef) {
+            const conflict = findProxyOrIpConflict({
+              ipAddress: chosenIp,
+              proxyReference: chosenProxyRef,
+              currentEmail: gmailEmail,
+              existingAccounts: workingAccounts,
+              existingIps: workingIps,
+            });
+            if (conflict.conflict) {
+              if (options.autoAssignUniqueProxies) {
+                chosenIp = '';
+                chosenProxyRef = '';
+              } else {
+                skipped.push({
+                  email: gmailEmail,
+                  reason: conflict.message || 'Proxy IP or Proxy # collides with another account.',
+                });
+                continue;
+              }
+            }
+          }
+
+          if (!chosenIp || !chosenProxyRef) {
+            const allocated = allocateUniqueProxyAssignment({
+              existingIps: [
+                ...workingAccounts.map((a) => a.assignedIpAddress || ''),
+                ...workingIps.map((i) => i.ipAddress),
+              ],
+              existingProxyRefs: [
+                ...workingAccounts.map((a) => a.proxyReference || ''),
+                ...workingIps.map((i) => i.proxyReference || ''),
+              ],
+              seedIndex: workingAccounts.length + idx,
+            });
+            if (!chosenIp) chosenIp = allocated.ipAddress;
+            if (!chosenProxyRef) chosenProxyRef = allocated.proxyReference;
+          }
+
+          let megaCredId: string | undefined;
+          let gmailCredId: string | undefined;
+          let usMailCredId: string | undefined;
+          if (options.sealProvidedPasswords) {
+            if (row.megaPassword?.trim()) {
+              megaCredId = await sealAndSaveCredential('MEGA', candidateCode, row.megaPassword.trim());
+            }
+            if (row.gmailPassword?.trim()) {
+              gmailCredId = await sealAndSaveCredential('GMAIL', gmailEmail, row.gmailPassword.trim());
+            }
+            if (row.usMailPassword?.trim()) {
+              usMailCredId = await sealAndSaveCredential('US_MAIL', row.usMailEmail, row.usMailPassword.trim());
+            }
+          }
+
+          let assignedIpId = '';
+          let resolvedIp = chosenIp;
+          if (chosenIp) {
+            const registeredIp = await registerIpAllowlistWithFallback({
+              ipAddress: chosenIp,
+              proxyLabel: `${row.advertiserName} Proxy`,
+              proxyReference: chosenProxyRef || undefined,
+              associatedAccountLabel: `${row.advertiserName} (${candidateCode})`,
+              associatedGmailEmail: gmailEmail,
+              status: 'ACTIVE',
+              enforceLoginRestriction: true,
+            });
+            resolvedIp = registeredIp.ipAddress;
+            assignedIpId = await createAuthorizedIp(user.uid, userEmail, {
+              ipAddress: resolvedIp,
+              ipVersion: registeredIp.ipVersion,
+              proxyLabel: `${row.advertiserName} Proxy`,
+              proxyReference: chosenProxyRef || undefined,
+              associatedAccountLabel: `${row.advertiserName} (${candidateCode})`,
+              associatedGmailEmail: gmailEmail,
+              connectionStatus: 'ONLINE',
+              status: 'ACTIVE',
+              enforceLoginRestriction: true,
+              lastConnectionStatus: 'NEVER',
+            });
+            workingIps.push({
+              id: assignedIpId,
+              ownerId: user.uid,
+              ipAddress: resolvedIp,
+              ipVersion: registeredIp.ipVersion,
+              proxyLabel: `${row.advertiserName} Proxy`,
+              proxyReference: chosenProxyRef || undefined,
+              associatedAccountLabel: `${row.advertiserName} (${candidateCode})`,
+              associatedGmailEmail: gmailEmail,
+              status: 'ACTIVE',
+              enforceLoginRestriction: true,
+              createdAt: '',
+              updatedAt: '',
+            });
+          }
+
+          const gmailAccountId = await createGmailAccount(user.uid, userEmail, {
+            email: gmailEmail,
+            provider: row.gmailProvider || 'gmail.com',
+            status: row.status === 'ACTIVE' ? 'ACTIVE' : 'PENDING',
+            oauthConnected: false,
+            connectionHealth: 'NEEDS_REAUTH',
+            credentialId: gmailCredId,
+          });
+
+          const usMailAccountId = await createUsMailAccount(user.uid, userEmail, {
+            email: row.usMailEmail,
+            provider: 'usmail.com',
+            status: row.status === 'ACTIVE' ? 'ACTIVE' : 'PENDING',
+            credentialId: usMailCredId,
+            linkedGmailId: gmailAccountId,
+            assignedIpId: assignedIpId || undefined,
+          });
+
+          let generatedToken: {
+            tokenPrefix: string;
+            tokenHash: string;
+            plaintextTokenOnce: string;
+            expiresAt: string;
+            scopes: string[];
+            rateLimitPerMin: number;
+          } | null = null;
+          try {
+            generatedToken = await generateProfileTokenWithFallback();
+          } catch {
+            // Optional token generation fallback
+          }
+
+          const megaAccountId = await createAdvertiserAccount(user.uid, userEmail, {
+            accountCode: candidateCode,
+            advertiserName: row.advertiserName,
+            businessIdentifier: row.businessIdentifier,
+            megaCredentialId: megaCredId,
+            email: gmailEmail,
+            status: row.status,
+            verificationStatus: row.status === 'ACTIVE' ? 'VERIFIED_MANUAL' : 'PENDING_CONFIRMATION',
+            availabilityStatus: row.status === 'ACTIVE' ? 'AVAILABLE' : 'PAUSED',
+            primaryState: row.primaryState,
+            primaryCity: row.primaryCity,
+            targetZip: row.targetZip,
+            mobileNumber: row.mobileNumber,
+            environment: row.environment,
+            notes: row.notes,
+            profileTokenPrefix: generatedToken?.tokenPrefix,
+            gmailAccountId,
+            gmailProvider: row.gmailProvider || 'gmail.com',
+            gmailEmail,
+            gmailCredentialId: gmailCredId,
+            usMailAccountId,
+            usMailEmail: row.usMailEmail,
+            usMailCredentialId: usMailCredId,
+            assignedIpId: assignedIpId || undefined,
+            assignedIpAddress: resolvedIp || undefined,
+            proxyReference: chosenProxyRef || undefined,
+            ipRestrictionEnabled: true,
+          });
+
+          if (generatedToken) {
+            registerEphemeralToken(megaAccountId, generatedToken.plaintextTokenOnce);
+            await saveIntegrationCredential(user.uid, userEmail, {
+              label: `Profile Token · ${candidateCode}`,
+              tokenKind: 'INTERNAL_APP_TOKEN',
+              provider: 'MEGAMANAGER_INTERNAL',
+              tokenPrefix: generatedToken.tokenPrefix,
+              tokenHash: generatedToken.tokenHash,
+              status: 'ACTIVE',
+              health: 'HEALTHY',
+              scopes: generatedToken.scopes,
+              expiresAt: generatedToken.expiresAt,
+              expirationType: 'NEVER_EXPIRES',
+              neverExpires: true,
+              validityDays: null,
+              rateLimitPerMin: generatedToken.rateLimitPerMin,
+            });
+          }
+
+          const starterAdId = await createAdvertisement(
+            user.uid,
+            userEmail,
+            buildStarterWomenSeekMenAd({
+              accountId: megaAccountId,
+              accountCode: candidateCode,
+              advertiserName: row.advertiserName,
+              primaryCity: row.primaryCity,
+              primaryState: row.primaryState,
+              targetZip: row.targetZip,
+              environment: row.environment,
+            })
+          );
+
+          try {
+            const stateMeta = getStateByCode(row.primaryState);
+            const cityMeta = getCitiesByState(row.primaryState).find(
+              (c) => c.name.toLowerCase() === row.primaryCity.trim().toLowerCase()
+            );
+            await createAdLocation(user.uid, userEmail, {
+              campaignName: `${row.advertiserName} (${candidateCode})`,
+              adId: starterAdId,
+              accountId: megaAccountId,
+              stateCode: (row.primaryState || 'NY').toUpperCase(),
+              stateName: stateMeta?.name || row.primaryState || 'New York',
+              city: row.primaryCity || cityMeta?.name || 'New York City',
+              zipCode: row.targetZip || cityMeta?.zipCodes[0] || '10019',
+              lat: cityMeta?.lat ?? stateMeta?.lat ?? 40.7128,
+              lng: cityMeta?.lng ?? stateMeta?.lng ?? -74.006,
+              status: 'ACTIVE',
+              environment: row.environment,
+            });
+          } catch {
+            // Optional market pin creation
+          }
+
+          await updateGmailAccount(gmailAccountId, user.uid, userEmail, {
+            linkedMegaAccountId: megaAccountId,
+            linkedUsMailId: usMailAccountId,
+          });
+          await updateUsMailAccount(usMailAccountId, user.uid, userEmail, {
+            linkedMegaAccountId: megaAccountId,
+          });
+          if (assignedIpId) {
+            await updateAuthorizedIp(assignedIpId, user.uid, userEmail, {
+              associatedAccountId: megaAccountId,
+              associatedAccountLabel: `${row.advertiserName} (${candidateCode})`,
+              associatedGmailId: gmailAccountId,
+              associatedGmailEmail: gmailEmail,
+            });
+          }
+
+          existingEmailSet.add(lowerEmail);
+          workingAccounts.push({
+            id: megaAccountId,
+            ownerId: user.uid,
+            accountCode: candidateCode,
+            advertiserName: row.advertiserName,
+            businessIdentifier: row.businessIdentifier,
+            email: gmailEmail,
+            gmailEmail,
+            status: row.status,
+            verificationStatus: 'VERIFIED_MANUAL',
+            availabilityStatus: 'AVAILABLE',
+            primaryState: row.primaryState,
+            primaryCity: row.primaryCity,
+            targetZip: row.targetZip,
+            environment: row.environment,
+            notes: row.notes,
+            assignedIpAddress: resolvedIp,
+            proxyReference: chosenProxyRef,
+            createdAt: '',
+            updatedAt: '',
+          });
+
+          createdSummaries.push({
+            accountId: megaAccountId,
+            accountCode: candidateCode,
+            advertiserName: row.advertiserName,
+            tokenPrefix: generatedToken?.tokenPrefix,
+            plaintextTokenOnce: generatedToken?.plaintextTokenOnce,
+            starterAdId,
+          });
+        }
+
+        await refreshIpContext();
+        return {
+          importedCount: createdSummaries.length,
+          skipped,
+          createdSummaries,
+        };
+      });
+    },
+    [
+      user,
+      userEmail,
+      accounts,
+      authorizedIps,
+      runAdminMutation,
+      sealAndSaveCredential,
+      registerIpAllowlistWithFallback,
+      generateProfileTokenWithFallback,
+      registerEphemeralToken,
       refreshIpContext,
     ]
   );
@@ -1424,13 +2149,36 @@ function MegaManagerShell() {
     async (mode: 'MONITOR' | 'ENFORCE') => {
       if (!user) return;
       await runAdminMutation(async () => {
-        await apiFetch('/api/ip-auth/settings', {
+        const res = await apiFetch<{
+          enforcementMode: 'MONITOR' | 'ENFORCE';
+          autoRegisteredEntry?: {
+            ipAddress: string;
+            ipVersion: 'IPv4' | 'IPv6';
+            proxyLabel: string;
+          } | null;
+        }>('/api/ip-auth/settings', {
           method: 'POST',
-          body: JSON.stringify({ enforcementMode: mode }),
+          body: JSON.stringify({ enforcementMode: mode, autoRegisterCurrentIp: true }),
         });
+        if (
+          res.autoRegisteredEntry &&
+          !authorizedIps.some(
+            (ip) => ip.ipAddress.toLowerCase() === res.autoRegisteredEntry!.ipAddress.toLowerCase()
+          )
+        ) {
+          await createAuthorizedIp(user.uid, userEmail, {
+            ipAddress: res.autoRegisteredEntry.ipAddress,
+            ipVersion: res.autoRegisteredEntry.ipVersion,
+            proxyLabel: res.autoRegisteredEntry.proxyLabel || 'Current Admin Session IP',
+            status: 'ACTIVE',
+            enforceLoginRestriction: true,
+            lastConnectionStatus: 'ALLOWED',
+            lastConnectionAt: new Date().toISOString(),
+          });
+        }
         await refreshIpContext();
         await recordIpAccessLog(user.uid, {
-          ipAddress: ipContext.clientIp || 'unknown',
+          ipAddress: res.autoRegisteredEntry?.ipAddress || ipContext.clientIp || 'unknown',
           ipVersion: ipContext.ipVersion,
           actorEmail: userEmail,
           outcome: 'IP_UPDATED',
@@ -1439,42 +2187,48 @@ function MegaManagerShell() {
         pushToast(
           'IP Policy Updated',
           mode === 'ENFORCE'
-            ? 'Strict IP Allowlist Enforcement is now active.'
+            ? res.autoRegisteredEntry
+              ? `Auto-registered your session IP (${res.autoRegisteredEntry.ipAddress}) and enabled Strict IP Allowlist Lock.`
+              : 'Strict IP Allowlist Enforcement is now active.'
             : 'Switched to Monitor & Audit Only mode.',
           'success'
         );
       });
     },
-    [user, userEmail, ipContext.clientIp, ipContext.ipVersion, runAdminMutation, refreshIpContext, pushToast]
+    [
+      user,
+      userEmail,
+      authorizedIps,
+      ipContext.clientIp,
+      ipContext.ipVersion,
+      runAdminMutation,
+      refreshIpContext,
+      pushToast,
+    ]
   );
 
   const handleRegisterCurrentIp = useCallback(async () => {
     if (!user || !ipContext.clientIp) return;
     await runAdminMutation(async () => {
-      const serverRes = await apiFetch<{
-        entry: { id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' };
-      }>('/api/ip-auth/allowlist', {
-        method: 'POST',
-        body: JSON.stringify({
-          ipAddress: ipContext.clientIp,
-          proxyLabel: 'Current Admin Session IP',
-          status: 'ACTIVE',
-          enforceLoginRestriction: true,
-        }),
+      const registeredIp = await registerIpAllowlistWithFallback({
+        ipAddress: ipContext.clientIp,
+        proxyLabel: 'Current Admin Session IP',
+        status: 'ACTIVE',
+        enforceLoginRestriction: true,
       });
       const existing = authorizedIps.find(
-        (ip) => ip.ipAddress.toLowerCase() === serverRes.entry.ipAddress.toLowerCase()
+        (ip) => ip.ipAddress.toLowerCase() === registeredIp.ipAddress.toLowerCase()
       );
       if (existing) {
         await updateAuthorizedIp(existing.id, user.uid, userEmail, {
-          ipAddress: serverRes.entry.ipAddress,
+          ipAddress: registeredIp.ipAddress,
           status: 'ACTIVE',
           enforceLoginRestriction: true,
         });
       } else {
         await createAuthorizedIp(user.uid, userEmail, {
-          ipAddress: serverRes.entry.ipAddress,
-          ipVersion: serverRes.entry.ipVersion,
+          ipAddress: registeredIp.ipAddress,
+          ipVersion: registeredIp.ipVersion,
           proxyLabel: 'Current Admin Session IP',
           status: 'ACTIVE',
           enforceLoginRestriction: true,
@@ -1483,9 +2237,18 @@ function MegaManagerShell() {
         });
       }
       await refreshIpContext();
-      pushToast('Current IP Registered', `${serverRes.entry.ipAddress} added to active allowlist.`, 'success');
+      pushToast('Current IP Registered', `${registeredIp.ipAddress} added to active allowlist.`, 'success');
     });
-  }, [user, userEmail, ipContext.clientIp, authorizedIps, runAdminMutation, refreshIpContext, pushToast]);
+  }, [
+    user,
+    userEmail,
+    ipContext.clientIp,
+    authorizedIps,
+    runAdminMutation,
+    registerIpAllowlistWithFallback,
+    refreshIpContext,
+    pushToast,
+  ]);
 
   const effectiveMapsKey =
     integrationsStatus.mapsBrowserKey || import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
@@ -1520,6 +2283,7 @@ function MegaManagerShell() {
         onSignIn={handleSignIn}
         loading={authLoading}
         error={authError}
+        geoStatus={geoStatus}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         siteMetrics={siteMetrics}
@@ -1528,6 +2292,7 @@ function MegaManagerShell() {
   }
 
   if (ipBlockedState) {
+    const isNonUsLock = ipBlockedState.code === 'US_RESIDENTS_ONLY';
     return (
       <div className="min-h-screen bg-workspace-canvas flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/60 rounded-2xl p-6 shadow-xl text-center space-y-4">
@@ -1536,10 +2301,11 @@ function MegaManagerShell() {
           </div>
           <div className="space-y-1">
             <h1 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              IP Authorization Required
+              {isNonUsLock ? 'US Residents Only — Access Restricted' : 'IP Authorization Required'}
             </h1>
             <p className="text-xs font-mono text-rose-600 dark:text-rose-400">
               {ipBlockedState.clientIp} ({ipBlockedState.ipVersion})
+              {ipBlockedState.countryCode ? ` · Country: ${ipBlockedState.countryCode}` : ''}
             </p>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
@@ -1714,17 +2480,54 @@ function MegaManagerShell() {
                     auditLogs={auditLogs}
                     ipAccessLogs={ipContext.logs.length > 0 ? ipContext.logs : ipAccessLogs}
                     canEdit={canEdit}
-                    clientIp={ipContext.clientIp || undefined}
+                    clientIp={ipContext.clientIp || geoStatus.clientIp || undefined}
+                    clientCountryCode={ipContext.countryCode || geoStatus.countryCode || 'US'}
+                    clientLocationLabel={
+                      [ipContext.city || geoStatus.city, ipContext.region || geoStatus.region]
+                        .filter(Boolean)
+                        .join(', ') || undefined
+                    }
+                    isUsResident={ipContext.isUsResident && geoStatus.isUsResident}
                     onNavigate={setActiveSection}
                     onRefreshWorkspace={async () => {
                       await refreshIpContext();
                     }}
                     onCreateCompleteAccount={handleCreateCompleteAccount}
                     onUpdateCompleteAccount={handleUpdateCompleteAccount}
+                    onImportDashboardAccounts={handleImportDashboardAccounts}
+                    onQuickSetAccountPassword={handleQuickSetAccountPassword}
                     onDeleteAccount={(account) =>
-                      runAdminMutation(() =>
-                        deleteAdvertiserAccount(account.id, user.uid, userEmail, account.accountCode)
-                      )
+                      runAdminMutation(async () => {
+                        await deleteAdvertiserAccount(account.id, user.uid, userEmail, account.accountCode);
+                        const linkedIps = authorizedIps.filter(
+                          (ip) => ip.id === account.assignedIpId || ip.associatedAccountId === account.id
+                        );
+                        for (const ip of linkedIps) {
+                          await updateAuthorizedIp(ip.id, user.uid, userEmail, {
+                            associatedAccountId: '',
+                            associatedAccountLabel: '',
+                            associatedGmailId: '',
+                            associatedGmailEmail: '',
+                          });
+                        }
+                        const linkedGmails = gmailAccounts.filter(
+                          (g) => g.linkedMegaAccountId === account.id
+                        );
+                        for (const g of linkedGmails) {
+                          await updateGmailAccount(g.id, user.uid, userEmail, {
+                            linkedMegaAccountId: '',
+                          });
+                        }
+                        const linkedUsMails = usMailAccounts.filter(
+                          (u) => u.linkedMegaAccountId === account.id
+                        );
+                        for (const u of linkedUsMails) {
+                          await updateUsMailAccount(u.id, user.uid, userEmail, {
+                            linkedMegaAccountId: '',
+                          });
+                        }
+                        await refreshIpContext();
+                      })
                     }
                     onAutoPostStarterAd={handleAutoPostStarterAd}
                     onRevealCredential={handleRevealCredential}
@@ -1812,6 +2615,7 @@ function MegaManagerShell() {
                     initialInspectAccountId={inspectMegaAccountId}
                     onConsumeInitialInspectAccount={() => setInspectMegaAccountId(null)}
                     onNavigate={setActiveSection}
+                    onCreateCompleteAccount={handleCreateCompleteAccount}
                     onCreateAccount={(payload) =>
                       runAdminMutation(() => createAdvertiserAccount(user.uid, userEmail, payload))
                     }
@@ -1819,7 +2623,25 @@ function MegaManagerShell() {
                       runAdminMutation(() => updateAdvertiserAccount(id, user.uid, userEmail, updates))
                     }
                     onDeleteAccount={(id, accountCode) =>
-                      runAdminMutation(() => deleteAdvertiserAccount(id, user.uid, userEmail, accountCode))
+                      runAdminMutation(async () => {
+                        await deleteAdvertiserAccount(id, user.uid, userEmail, accountCode);
+                        const linkedIps = authorizedIps.filter((ip) => ip.associatedAccountId === id);
+                        for (const ip of linkedIps) {
+                          await updateAuthorizedIp(ip.id, user.uid, userEmail, {
+                            associatedAccountId: '',
+                            associatedAccountLabel: '',
+                            associatedGmailId: '',
+                            associatedGmailEmail: '',
+                          });
+                        }
+                        for (const g of gmailAccounts.filter((item) => item.linkedMegaAccountId === id)) {
+                          await updateGmailAccount(g.id, user.uid, userEmail, { linkedMegaAccountId: '' });
+                        }
+                        for (const u of usMailAccounts.filter((item) => item.linkedMegaAccountId === id)) {
+                          await updateUsMailAccount(u.id, user.uid, userEmail, { linkedMegaAccountId: '' });
+                        }
+                        await refreshIpContext();
+                      })
                     }
                     onReplaceDemoWithProduction={(onProgress) =>
                       runAdminMutation(() =>
@@ -1890,6 +2712,13 @@ function MegaManagerShell() {
                     serverIpLogs={ipContext.logs}
                     clientIp={ipContext.clientIp}
                     clientIpVersion={ipContext.ipVersion}
+                    clientCountryCode={ipContext.countryCode || geoStatus.countryCode || 'US'}
+                    clientLocationLabel={
+                      [ipContext.city || geoStatus.city, ipContext.region || geoStatus.region]
+                        .filter(Boolean)
+                        .join(', ') || undefined
+                    }
+                    mapsApiKey={effectiveMapsKey}
                     isCurrentIpAllowlisted={
                       ipContext.isAllowlisted ||
                       authorizedIps.some(
@@ -1906,16 +2735,14 @@ function MegaManagerShell() {
                     onCreateIp={(payload) =>
                       runAdminMutation(async () => {
                         const { confirmSuspectIpOverride, ...restPayload } = payload;
-                        const serverRes = await apiFetch<{
-                          entry: { id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' };
-                        }>('/api/ip-auth/allowlist', {
-                          method: 'POST',
-                          body: JSON.stringify({ ...restPayload, confirmSuspectIpOverride }),
+                        const registeredIp = await registerIpAllowlistWithFallback({
+                          ...restPayload,
+                          confirmSuspectIpOverride,
                         });
                         const docId = await createAuthorizedIp(user.uid, userEmail, {
                           ...restPayload,
-                          ipAddress: serverRes.entry.ipAddress,
-                          ipVersion: serverRes.entry.ipVersion,
+                          ipAddress: registeredIp.ipAddress,
+                          ipVersion: registeredIp.ipVersion,
                         });
                         await refreshIpContext();
                         return docId;
@@ -1930,20 +2757,15 @@ function MegaManagerShell() {
                         let normalizedIp = restUpdates.ipAddress;
                         let normalizedVersion = restUpdates.ipVersion;
                         if (targetIp) {
-                          const serverRes = await apiFetch<{
-                            entry: { id: string; ipAddress: string; ipVersion: 'IPv4' | 'IPv6' };
-                          }>('/api/ip-auth/allowlist', {
-                            method: 'POST',
-                            body: JSON.stringify({
-                              id,
-                              ...restUpdates,
-                              ipAddress: targetIp,
-                              proxyLabel: targetProxyLabel,
-                              confirmSuspectIpOverride,
-                            }),
+                          const registeredIp = await registerIpAllowlistWithFallback({
+                            id,
+                            ...restUpdates,
+                            ipAddress: targetIp,
+                            proxyLabel: targetProxyLabel,
+                            confirmSuspectIpOverride,
                           });
-                          normalizedIp = serverRes.entry.ipAddress;
-                          normalizedVersion = serverRes.entry.ipVersion;
+                          normalizedIp = registeredIp.ipAddress;
+                          normalizedVersion = registeredIp.ipVersion;
                         }
                         await updateAuthorizedIp(id, user.uid, userEmail, {
                           ...restUpdates,
@@ -1955,10 +2777,18 @@ function MegaManagerShell() {
                     }
                     onRevokeIp={(item) =>
                       runAdminMutation(async () => {
-                        await apiFetch('/api/ip-auth/revoke', {
-                          method: 'POST',
-                          body: JSON.stringify({ id: item.id, ipAddress: item.ipAddress }),
-                        });
+                        if (isApiBackendConfigured()) {
+                          try {
+                            await apiFetch('/api/ip-auth/revoke', {
+                              method: 'POST',
+                              body: JSON.stringify({ id: item.id, ipAddress: item.ipAddress }),
+                            });
+                          } catch (err) {
+                            if (!isBackendUnavailableError(err)) {
+                              throw err;
+                            }
+                          }
+                        }
                         await updateAuthorizedIp(item.id, user.uid, userEmail, {
                           ipAddress: item.ipAddress,
                           status: 'REVOKED',
@@ -2323,6 +3153,7 @@ function MegaManagerShell() {
                     isSuperAdmin={isAuthorizedAdmin}
                     theme={theme}
                     clientIp={ipContext.clientIp || undefined}
+                    clientCountryCode={ipContext.countryCode || geoStatus.countryCode || 'US'}
                     enforcementMode={ipContext.enforcementMode}
                     vaultStatus={ipContext.vaultStatus}
                     gmailOAuthConnected={Boolean(googleAccessToken)}

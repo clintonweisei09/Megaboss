@@ -1,13 +1,32 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DASHBOARD_SAMPLE_CSV,
   exportAccountsToCsv,
   getTargetEnvironments,
   MAX_CSV_FILE_BYTES,
   parseAccountsCsv,
+  parseDashboardImportRows,
   SAMPLE_ACCOUNTS_CSV,
 } from '../src/lib/csvUtils.ts';
 import { MAX_INPUT_FILE_BYTES } from '../src/lib/imageUtils.ts';
-import type { AdvertiserAccount } from '../src/types/megamanager.ts';
+import {
+  US_CENSUS_REGIONS,
+  US_STATE_TILE_GRID,
+  buildProxyMapNodes,
+  summarizeRegionalResidency,
+} from '../src/lib/usResidencyMap.ts';
+import {
+  BackendUnavailableError,
+  isBackendUnavailableError,
+} from '../src/lib/apiClient.ts';
+import {
+  BROWSER_VAULT_KEY_VERSION,
+  generateClientProfileToken,
+  isBrowserVaultKeyVersion,
+  revealWithBrowserVault,
+  sealWithBrowserVault,
+} from '../src/lib/clientCredentialVault.ts';
+import type { AdvertiserAccount, AuthorizedIpRecord } from '../src/types/megamanager.ts';
 
 describe('Account CSV import/export', () => {
   it('parses the bundled sample CSV cleanly', () => {
@@ -247,10 +266,16 @@ describe('Account CSV import/export', () => {
   });
 });
 
-import { validateClientIpAddress } from '../src/lib/ipValidation.ts';
+import {
+  allocateUniqueProxyAssignment,
+  findProxyOrIpConflict,
+  validateClientIpAddress,
+} from '../src/lib/ipValidation.ts';
 import { revealSecret, sealSecret } from '../src/server/credentialVault.ts';
 import {
   evaluateIpAccess,
+  evaluateUsResidencyFromIp,
+  getTrustedClientIp,
   normalizeIpAddress,
   revokeServerIpEntry,
   syncAllowlistEntriesFromClient,
@@ -681,6 +706,327 @@ describe('Security & IP Enforcement Alert Collector', () => {
     expect(alerts.map((a) => a.outcome)).toEqual(['ERROR', 'RATE_LIMITED', 'LOGIN_REJECTED']);
   });
 });
+
+describe('US Residents Only Geo-IP, Cloud Proxy Hop Detection, Unique Proxies & Dashboard Import', () => {
+  it('blocks non-US IPs/edge headers and permits US IPs and local preview hosts', () => {
+    const ukRes = evaluateUsResidencyFromIp('212.58.244.22');
+    expect(ukRes.isUsResident).toBe(false);
+    expect(ukRes.countryCode).toBe('GB');
+
+    const deRes = evaluateUsResidencyFromIp('88.198.24.108');
+    expect(deRes.isUsResident).toBe(false);
+    expect(deRes.countryCode).toBe('DE');
+
+    const headerBlocked = evaluateUsResidencyFromIp('8.8.8.8', { 'cf-ipcountry': 'CA' });
+    expect(headerBlocked.isUsResident).toBe(false);
+    expect(headerBlocked.countryCode).toBe('CA');
+
+    const usRes = evaluateUsResidencyFromIp('8.8.8.8');
+    expect(usRes.isUsResident).toBe(true);
+    expect(usRes.countryCode).toBe('US');
+
+    // Localhost & container link-local hops remain permitted when no non-US header exists
+    const linkLocal = evaluateUsResidencyFromIp('169.254.169.126');
+    expect(linkLocal.isUsResident).toBe(true);
+
+    const linkLocalNonUsHeader = evaluateUsResidencyFromIp('169.254.169.126', {
+      'x-appengine-country': 'FR',
+    });
+    expect(linkLocalNonUsHeader.isUsResident).toBe(false);
+    expect(linkLocalNonUsHeader.countryCode).toBe('FR');
+  });
+
+  it('extracts public client IP ahead of 169.254.169.126 container proxy hops', () => {
+    const reqLike = {
+      headers: {
+        'x-forwarded-for': '8.8.8.8, 169.254.169.126',
+      },
+      ip: '169.254.169.126',
+      socket: { remoteAddress: '169.254.169.126' },
+    } as unknown as Parameters<typeof getTrustedClientIp>[0];
+
+    const resolved = getTrustedClientIp(reqLike);
+    expect(resolved.ipAddress).toBe('8.8.8.8');
+    expect(resolved.ipVersion).toBe('IPv4');
+    expect(resolved.isContainerProxyFallback).toBe(false);
+  });
+
+  it('enforces unique proxy IP and proxy reference per email/account', () => {
+    syncAllowlistEntriesFromClient([]);
+    upsertServerIpEntry(
+      {
+        ipAddress: '198.51.100.70',
+        proxyLabel: 'Account A Proxy',
+        proxyReference: '7001',
+        associatedAccountId: 'acct-a',
+        associatedGmailEmail: 'alpha@gmail.com',
+      },
+      'adminmegaproads@gmail.com'
+    );
+
+    // Reject assigning the same IP to a different email/account
+    expect(() =>
+      upsertServerIpEntry(
+        {
+          ipAddress: '198.51.100.70',
+          proxyLabel: 'Account B Proxy',
+          proxyReference: '7002',
+          associatedAccountId: 'acct-b',
+          associatedGmailEmail: 'beta@gmail.com',
+        },
+        'adminmegaproads@gmail.com'
+      )
+    ).toThrow(/already assigned.*unique proxy/i);
+
+    // Reject reusing the same proxyReference for a different email/account
+    expect(() =>
+      upsertServerIpEntry(
+        {
+          ipAddress: '198.51.100.71',
+          proxyLabel: 'Account B Proxy',
+          proxyReference: '7001',
+          associatedAccountId: 'acct-b',
+          associatedGmailEmail: 'beta@gmail.com',
+        },
+        'adminmegaproads@gmail.com'
+      )
+    ).toThrow(/Proxy #7001/i);
+
+    const auto = allocateUniqueProxyAssignment({
+      existingIps: ['198.51.100.10'],
+      existingProxyRefs: ['5954'],
+      seedIndex: 0,
+    });
+    expect(auto.ipAddress).not.toBe('198.51.100.10');
+    expect(auto.proxyReference).not.toBe('5954');
+
+    const conflict = findProxyOrIpConflict({
+      ipAddress: '198.51.100.70',
+      proxyReference: '7005',
+      currentAccountId: 'acct-b',
+      currentEmail: 'beta@gmail.com',
+      existingAccounts: [
+        {
+          id: 'acct-a',
+          accountCode: 'MP-A',
+          advertiserName: 'Alpha',
+          email: 'alpha@gmail.com',
+          assignedIpAddress: '198.51.100.70',
+          proxyReference: '7001',
+        },
+      ],
+      existingIps: [],
+    });
+    expect(conflict.conflict).toBe(true);
+    syncAllowlistEntriesFromClient([]);
+  });
+
+  it('parses Dashboard import accounts including email & password sets and unique proxy fields', () => {
+    const parsed = parseDashboardImportRows(DASHBOARD_SAMPLE_CSV);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.validRows).toHaveLength(2);
+    expect(parsed.validRows[0]).toMatchObject({
+      gmailEmail: 'amber.lane.ny@gmail.com',
+      gmailPassword: 'VaultPass!2026',
+      usMailEmail: 'amber.lane.ny@usmail.com',
+      usMailPassword: 'UsMailPass!2026',
+      assignedIpAddress: '198.51.100.41',
+      proxyReference: '5954',
+    });
+    expect(parsed.validRows[1].assignedIpAddress).not.toBe(parsed.validRows[0].assignedIpAddress);
+    expect(parsed.validRows[1].proxyReference).not.toBe(parsed.validRows[0].proxyReference);
+  });
+
+  it('captures optional Account / MegaPersonals password on Dashboard CSV import', () => {
+    const csv = [
+      'accountCode,advertiserName,gmailEmail,gmailPassword,megaPassword,usMailEmail,usMailPassword,assignedIpAddress,proxyReference,primaryState,primaryCity,targetZip',
+      'MP-PWD-01,Nova Studio,nova.ny@gmail.com,GmPass!1,MegaVault!99,nova.ny@usmail.com,UsPass!2,198.51.100.88,5988,NY,New York City,10019',
+    ].join('\n');
+    const parsed = parseDashboardImportRows(csv);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.validRows).toHaveLength(1);
+    expect(parsed.validRows[0].megaPassword).toBe('MegaVault!99');
+  });
+});
+
+describe('US Proxy Location & Regional Residency Map', () => {
+  it('covers all 50 US states + DC with unique cartogram tile coordinates across all 4 Census regions', () => {
+    expect(US_STATE_TILE_GRID).toHaveLength(51);
+    const coords = new Set(US_STATE_TILE_GRID.map((t) => `${t.row}:${t.col}`));
+    expect(coords.size).toBe(51);
+    const regionsPresent = new Set(US_STATE_TILE_GRID.map((t) => t.region));
+    for (const region of US_CENSUS_REGIONS) {
+      expect(regionsPresent.has(region)).toBe(true);
+    }
+  });
+
+  it('maps proxy IPs to US regions/states via linked accounts & labels and summarizes regional residency', () => {
+    const accounts: AdvertiserAccount[] = [
+      {
+        id: 'acct-fl',
+        ownerId: 'uid-1',
+        accountCode: 'MP-FL-1',
+        advertiserName: 'Miami Studio',
+        businessIdentifier: 'BIZ-FL-1',
+        email: 'miami@gmail.com',
+        status: 'ACTIVE',
+        verificationStatus: 'VERIFIED_MANUAL',
+        availabilityStatus: 'AVAILABLE',
+        primaryState: 'FL',
+        primaryCity: 'Miami',
+        targetZip: '33131',
+        environment: 'production',
+        notes: '',
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'acct-wa',
+        ownerId: 'uid-1',
+        accountCode: 'MP-WA-1',
+        advertiserName: 'Seattle Studio',
+        businessIdentifier: 'BIZ-WA-1',
+        email: 'seattle@gmail.com',
+        status: 'ACTIVE',
+        verificationStatus: 'VERIFIED_MANUAL',
+        availabilityStatus: 'AVAILABLE',
+        primaryState: 'WA',
+        primaryCity: 'Seattle',
+        targetZip: '98101',
+        environment: 'production',
+        notes: '',
+        createdAt: '',
+        updatedAt: '',
+      },
+    ];
+
+    const ips: AuthorizedIpRecord[] = [
+      {
+        id: 'ip-1',
+        ownerId: 'uid-1',
+        ipAddress: '198.51.100.11',
+        ipVersion: 'IPv4',
+        proxyLabel: 'Florida Dedicated',
+        proxyReference: '6001',
+        associatedAccountId: 'acct-fl',
+        status: 'ACTIVE',
+        enforceLoginRestriction: true,
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'ip-2',
+        ownerId: 'uid-1',
+        ipAddress: '198.51.100.12',
+        ipVersion: 'IPv4',
+        proxyLabel: 'Chicago IL Proxy',
+        proxyReference: '6002',
+        status: 'REVOKED',
+        enforceLoginRestriction: true,
+        createdAt: '',
+        updatedAt: '',
+      },
+      {
+        id: 'ip-3',
+        ownerId: 'uid-1',
+        ipAddress: '198.51.100.13',
+        ipVersion: 'IPv4',
+        proxyLabel: 'Northwest Hub',
+        proxyReference: '6003',
+        associatedAccountId: 'acct-wa',
+        status: 'ACTIVE',
+        enforceLoginRestriction: true,
+        createdAt: '',
+        updatedAt: '',
+      },
+    ];
+
+    const nodes = buildProxyMapNodes(ips, accounts, { clientCountryCode: 'US' });
+    expect(nodes).toHaveLength(3);
+    expect(nodes[0]).toMatchObject({ stateCode: 'FL', city: 'Miami', region: 'South', residencyStatus: 'US_RESIDENT_VERIFIED' });
+    expect(nodes[1]).toMatchObject({ stateCode: 'IL', city: 'Chicago', region: 'Midwest' });
+    expect(nodes[2]).toMatchObject({ stateCode: 'WA', city: 'Seattle', region: 'West' });
+
+    const regions = summarizeRegionalResidency(nodes, 'US');
+    const south = regions.find((r) => r.region === 'South')!;
+    const midwest = regions.find((r) => r.region === 'Midwest')!;
+    const northeast = regions.find((r) => r.region === 'Northeast')!;
+    expect(south.activeProxies).toBe(1);
+    expect(south.residencyStatus).toBe('US_RESIDENT_VERIFIED');
+    expect(midwest.revokedOrBlocked).toBe(1);
+    expect(northeast.residencyStatus).toBe('NO_PROXIES');
+
+    const nonUsNodes = buildProxyMapNodes(ips, accounts, { clientCountryCode: 'GB' });
+    const nonUsRegions = summarizeRegionalResidency(nonUsNodes, 'GB');
+    expect(nonUsRegions.find((r) => r.region === 'South')?.residencyStatus).toBe('NON_US_RESTRICTED');
+  });
+
+  it('strips ports and brackets from forwarded IPv4/IPv6 headers in normalizeIpAddress and getTrustedClientIp', () => {
+    expect(normalizeIpAddress('203.0.113.10:54321')).toBe('203.0.113.10');
+    expect(normalizeIpAddress('"198.51.100.77:443"')).toBe('198.51.100.77');
+    expect(normalizeIpAddress('[2001:db8::42]:8443')).toBe('2001:db8::42');
+    expect(normalizeIpAddress('[2001:db8::42]')).toBe('2001:db8::42');
+    expect(normalizeIpAddress('::ffff:198.51.100.9:9000')).toBe('198.51.100.9');
+
+    const reqWithPort = {
+      headers: {
+        'x-forwarded-for': '8.8.4.4:61234, 169.254.169.126',
+      },
+      ip: '169.254.169.126',
+      socket: { remoteAddress: '169.254.169.126' },
+    } as unknown as Parameters<typeof getTrustedClientIp>[0];
+
+    const resolved = getTrustedClientIp(reqWithPort);
+    expect(resolved.ipAddress).toBe('8.8.4.4');
+    expect(resolved.ipVersion).toBe('IPv4');
+    expect(resolved.isContainerProxyFallback).toBe(false);
+  });
+});
+
+describe('API Backend Unavailable Fallback & WebCrypto Credential Vault', () => {
+  it('classifies HTTP 403 HTML and GitHub Pages API errors as BackendUnavailableError without masking JSON errors', () => {
+    const html403 = new BackendUnavailableError('The Express API endpoint returned an HTML page instead of JSON (HTTP 403).', {
+      status: 403,
+      isHtmlResponse: true,
+    });
+    expect(isBackendUnavailableError(html403)).toBe(true);
+    expect(
+      isBackendUnavailableError(
+        new Error(
+          'The API returned an HTML page instead of JSON (HTTP 403). The Express API is not configured for this GitHub Pages site.'
+        )
+      )
+    ).toBe(true);
+    expect(isBackendUnavailableError(new Error('Failed to fetch'))).toBe(true);
+    expect(isBackendUnavailableError(new Error('IP address is blocked by allowlist policy.'))).toBe(false);
+    expect(isBackendUnavailableError(new Error('Invalid IPv4 octet "999".'))).toBe(false);
+  });
+
+  it('seals and reveals passwords via WebCrypto AES-256-GCM fallback and generates NEVER_EXPIRES SHA-256 tokens', async () => {
+    const sealed = await sealWithBrowserVault('test-admin-uid', 'VaultSecret!2026');
+    expect(sealed.algorithm).toBe('aes-256-gcm');
+    expect(sealed.keyVersion).toBe(BROWSER_VAULT_KEY_VERSION);
+    expect(isBrowserVaultKeyVersion(sealed.keyVersion)).toBe(true);
+    expect(sealed.ciphertext.length).toBeGreaterThanOrEqual(8);
+    expect(sealed.iv.length).toBeGreaterThanOrEqual(12);
+    expect(sealed.authTag.length).toBeGreaterThanOrEqual(12);
+    expect(sealed.ciphertext).not.toContain('VaultSecret!2026');
+
+    const revealed = await revealWithBrowserVault('test-admin-uid', sealed);
+    expect(revealed).toBe('VaultSecret!2026');
+
+    const tok = await generateClientProfileToken();
+    expect(tok.plaintextTokenOnce).toMatch(/^mm_live_/);
+    expect(tok.tokenPrefix).toBe(tok.plaintextTokenOnce.slice(0, 14));
+    expect(tok.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(tok.expirationType).toBe('NEVER_EXPIRES');
+    expect(tok.neverExpires).toBe(true);
+    expect(tok.validityDays).toBeNull();
+  });
+});
+
+
+
 
 
 

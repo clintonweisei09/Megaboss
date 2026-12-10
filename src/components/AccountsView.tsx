@@ -7,6 +7,7 @@ import {
   Search,
   Edit3,
   Eye,
+  EyeOff,
   Trash2,
   ArrowUpDown,
   X,
@@ -24,12 +25,15 @@ import {
   ExternalLink,
   Archive,
   ArchiveRestore,
+  Sparkles,
+  Lock,
 } from 'lucide-react';
 import { CategoryHomepage } from './CategoryHomepage.tsx';
 import { StatusLabel } from './StatusLabel.tsx';
 import { TokensBadge } from './TokensBadge.tsx';
 import { AccountDetailDrawer } from './AccountDetailDrawer.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
+import type { CompleteAccountCreatedResult, CompleteAccountFormInput } from './DashboardView.tsx';
 import { US_STATES, getCitiesByState } from '../data/usLocations.ts';
 import {
   buildStarterWomenSeekMenAd,
@@ -49,8 +53,14 @@ import {
   isSafeProfilePhotoUrl,
   processProfilePhotoFile,
 } from '../lib/imageUtils.ts';
+import {
+  allocateUniqueProxyAssignment,
+  findProxyOrIpConflict,
+  validateClientIpAddress,
+} from '../lib/ipValidation.ts';
 import { DISPLAY_COLORS } from '../lib/displayStyles.ts';
-import { apiFetch, isApiBackendConfigured } from '../lib/apiClient.ts';
+import { apiFetch, isApiBackendConfigured, isBackendUnavailableError } from '../lib/apiClient.ts';
+import { generateClientProfileToken } from '../lib/clientCredentialVault.ts';
 import {
   ADMIN_ONLY_ERROR_MESSAGE,
   ADMIN_RULES_PUBLISH_MESSAGE,
@@ -64,6 +74,7 @@ import type {
   AdvertisementLocation,
   AdvertiserAccount,
   AuditLog,
+  AuthorizedIpRecord,
   EnvironmentMode,
   IntegrationCredential,
   VerificationRecord,
@@ -75,7 +86,9 @@ interface AccountsViewProps {
   locations: AdvertisementLocation[];
   auditLogs: AuditLog[];
   verifications?: VerificationRecord[];
+  authorizedIps?: AuthorizedIpRecord[];
   canEdit?: boolean;
+  onCreateCompleteAccount?: (input: CompleteAccountFormInput) => Promise<CompleteAccountCreatedResult | void>;
   onCreateAccount: (payload: Omit<AdvertiserAccount, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>) => Promise<string>;
   onUpdateAccount: (id: string, updates: Partial<AdvertiserAccount>) => Promise<void>;
   onDeleteAccount: (id: string, accountCode: string) => Promise<void>;
@@ -102,7 +115,9 @@ export function AccountsView({
   locations,
   auditLogs,
   verifications = [],
+  authorizedIps = [],
   canEdit = false,
+  onCreateCompleteAccount,
   onCreateAccount,
   onUpdateAccount,
   onDeleteAccount,
@@ -151,13 +166,19 @@ export function AccountsView({
   const [accountCode, setAccountCode] = useState('');
   const [advertiserName, setAdvertiserName] = useState('');
   const [businessIdentifier, setBusinessIdentifier] = useState('');
+  const [megaPassword, setMegaPassword] = useState('');
   const [email, setEmail] = useState('');
+  const [gmailPassword, setGmailPassword] = useState('');
+  const [usMailEmail, setUsMailEmail] = useState('');
+  const [usMailPassword, setUsMailPassword] = useState('');
+  const [assignedIpAddress, setAssignedIpAddress] = useState('');
+  const [proxyReference, setProxyReference] = useState('');
   const [mobileNumber, setMobileNumber] = useState('');
   const [ageInput, setAgeInput] = useState('');
   const [profilePhotoUrl, setProfilePhotoUrl] = useState('');
   const [addPhotoBusy, setAddPhotoBusy] = useState(false);
   const addPhotoInputRef = useRef<HTMLInputElement | null>(null);
-  const [status, setStatus] = useState<AccountStatus>('PENDING_VERIFICATION');
+  const [status, setStatus] = useState<AccountStatus>('ACTIVE');
   const [primaryState, setPrimaryState] = useState('NY');
   const [primaryCity, setPrimaryCity] = useState('New York City');
   const [targetZip, setTargetZip] = useState('10019');
@@ -168,6 +189,11 @@ export function AccountsView({
   const [autoPostWomenSeekMen, setAutoPostWomenSeekMen] = useState<boolean>(true);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [showModalPasswords, setShowModalPasswords] = useState<{
+    mega: boolean;
+    gmail: boolean;
+    usMail: boolean;
+  }>({ mega: false, gmail: false, usMail: false });
 
   // CSV Import Modal
   const [csvOpen, setCsvOpen] = useState(false);
@@ -224,12 +250,36 @@ export function AccountsView({
     [selectedAccount, accounts]
   );
 
+  const nextUniqueProxy = useMemo(
+    () =>
+      allocateUniqueProxyAssignment({
+        existingIps: [
+          ...accounts.map((a) => a.assignedIpAddress || ''),
+          ...authorizedIps.map((ip) => ip.ipAddress),
+        ],
+        existingProxyRefs: [
+          ...accounts.map((a) => a.proxyReference || ''),
+          ...authorizedIps.map((ip) => ip.proxyReference || ''),
+        ],
+        seedIndex: accounts.length,
+      }),
+    [accounts, authorizedIps]
+  );
+
   const openAddModal = () => {
     if (!canEdit) {
       onNotify('Read-Only Subscriber', ADMIN_ONLY_ERROR_MESSAGE, 'warning');
       return;
     }
+    setAccountCode(`MP-${Date.now().toString().slice(-5)}`);
+    setMegaPassword('');
+    setGmailPassword('');
+    setUsMailEmail('');
+    setUsMailPassword('');
+    setAssignedIpAddress(nextUniqueProxy.ipAddress);
+    setProxyReference(nextUniqueProxy.proxyReference);
     setTokenBalance(getVariedStarterTokenBalance(accounts.length + Date.now()));
+    setShowModalPasswords({ mega: false, gmail: false, usMail: false });
     setAddOpen(true);
   };
 
@@ -549,20 +599,29 @@ export function AccountsView({
   };
 
   const generateTokenSafely = async () => {
+    if (isApiBackendConfigured()) {
+      try {
+        return await apiFetch<{
+          plaintextTokenOnce: string;
+          tokenPrefix: string;
+          tokenHash: string;
+          expiresAt: string;
+          expirationType: 'DAYS' | 'CUSTOM_DATE' | 'NEVER_EXPIRES';
+          neverExpires: boolean;
+          validityDays: number | null;
+          rateLimitPerMin: number;
+        }>('/api/tokens/generate', {
+          method: 'POST',
+          body: JSON.stringify({ expirationType: 'NEVER_EXPIRES', neverExpires: true }),
+        });
+      } catch (err) {
+        if (!isBackendUnavailableError(err)) {
+          return null;
+        }
+      }
+    }
     try {
-      return await apiFetch<{
-        plaintextTokenOnce: string;
-        tokenPrefix: string;
-        tokenHash: string;
-        expiresAt: string;
-        expirationType: 'DAYS' | 'CUSTOM_DATE' | 'NEVER_EXPIRES';
-        neverExpires: boolean;
-        validityDays: number | null;
-        rateLimitPerMin: number;
-      }>('/api/tokens/generate', {
-        method: 'POST',
-        body: JSON.stringify({ expirationType: 'NEVER_EXPIRES', neverExpires: true }),
-      });
+      return await generateClientProfileToken();
     } catch {
       return null;
     }
@@ -574,11 +633,11 @@ export function AccountsView({
     try {
       const cleanCode = accountCode.trim();
       const cleanName = advertiserName.trim();
+      const cleanEmail = email.trim();
       const parsedBalance = Number(tokenBalance);
       const cleanBalance = Number.isFinite(parsedBalance)
         ? Math.max(0, Math.min(1000000, Math.round(parsedBalance)))
         : getVariedStarterTokenBalance(cleanCode);
-      const generatedToken = await generateTokenSafely();
 
       const cleanMobile = mobileNumber.replace(/\./g, '-').replace(/\s+/g, ' ').trim();
       if (cleanMobile !== '' && !/^[+0-9()\-\s]{7,24}$/.test(cleanMobile)) {
@@ -594,11 +653,121 @@ export function AccountsView({
         parsedAge = n;
       }
 
+      let normalizedIp = assignedIpAddress.trim();
+      if (normalizedIp) {
+        const ipCheck = validateClientIpAddress(normalizedIp);
+        if (!ipCheck.valid) {
+          throw new Error(ipCheck.error || 'Enter a valid IPv4 or IPv6 proxy address.');
+        }
+        normalizedIp = ipCheck.normalized;
+      }
+
+      const conflictCheck = findProxyOrIpConflict({
+        ipAddress: normalizedIp,
+        proxyReference: proxyReference.trim(),
+        currentEmail: cleanEmail,
+        existingAccounts: accounts,
+        existingIps: authorizedIps,
+      });
+      if (conflictCheck.conflict) {
+        throw new Error(
+          conflictCheck.message || 'Each email and account must use a unique proxy IP and Proxy Number.'
+        );
+      }
+
+      if (onCreateCompleteAccount) {
+        const domain = cleanEmail.includes('@') ? cleanEmail.split('@')[1] : 'gmail.com';
+        const resolvedUsMail = usMailEmail.trim() || `${cleanEmail.split('@')[0]}@usmail.com`;
+        const created = await onCreateCompleteAccount({
+          accountCode: cleanCode,
+          advertiserName: cleanName,
+          businessIdentifier: (businessIdentifier.trim() || cleanCode).slice(0, 120),
+          megaPassword: megaPassword.trim() || undefined,
+          gmailEmail: cleanEmail,
+          gmailProvider: domain || 'gmail.com',
+          gmailPassword: gmailPassword.trim() || undefined,
+          usMailEmail: resolvedUsMail,
+          usMailPassword: usMailPassword.trim() || undefined,
+          assignedIpAddress: normalizedIp,
+          proxyReference: proxyReference.trim() || undefined,
+          ipProxyLabel: `${cleanName} (${primaryCity}, ${primaryState})`,
+          ipRestrictionEnabled: true,
+          status,
+          primaryState,
+          primaryCity,
+          targetZip,
+          mobileNumber: cleanMobile,
+          age: parsedAge,
+          profilePhotoUrl: profilePhotoUrl || undefined,
+          tokenBalance: cleanBalance,
+          autoPostWomenSeekMen,
+          environment,
+          notes: notes.trim(),
+        });
+
+        const openedAccount: AdvertiserAccount = {
+          id: created?.accountId || cleanCode,
+          ownerId: '',
+          accountCode: cleanCode,
+          advertiserName: cleanName,
+          businessIdentifier: (businessIdentifier.trim() || cleanCode).slice(0, 120),
+          email: cleanEmail,
+          gmailEmail: cleanEmail,
+          usMailEmail: resolvedUsMail,
+          assignedIpAddress: normalizedIp || undefined,
+          proxyReference: proxyReference.trim() || undefined,
+          status,
+          verificationStatus: status === 'ACTIVE' ? 'VERIFIED_MANUAL' : 'PENDING_CONFIRMATION',
+          availabilityStatus: status === 'ACTIVE' ? 'AVAILABLE' : 'PAUSED',
+          primaryState,
+          primaryCity,
+          targetZip,
+          environment,
+          tokenBalance: cleanBalance,
+          ...(cleanMobile ? { mobileNumber: cleanMobile } : {}),
+          ...(parsedAge !== undefined ? { age: parsedAge } : {}),
+          ...(profilePhotoUrl ? { profilePhotoUrl } : {}),
+          ...(created?.tokenPrefix ? { profileTokenPrefix: created.tokenPrefix } : {}),
+          notes: notes.trim(),
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSelectedAccount(openedAccount);
+
+        setAddOpen(false);
+        setAccountCode('');
+        setAdvertiserName('');
+        setBusinessIdentifier('');
+        setMegaPassword('');
+        setEmail('');
+        setGmailPassword('');
+        setUsMailEmail('');
+        setUsMailPassword('');
+        setAssignedIpAddress('');
+        setProxyReference('');
+        setMobileNumber('');
+        setAgeInput('');
+        setProfilePhotoUrl('');
+        setTokenBalance(getVariedStarterTokenBalance(accounts.length + 2));
+        setAutoPostWomenSeekMen(true);
+        setNotes('');
+
+        onNotify(
+          created?.starterAdId ? 'Account Added to Central Dashboard & Ad Posted' : 'Account Added',
+          created?.starterAdId
+            ? `${cleanCode} saved (${cleanBalance} tokens) · Token ${created.tokenPrefix || 'generated'} · WOMEN SEEK MEN Ad ${created.starterAdId}.`
+            : `Authorized advertiser account ${cleanCode} saved & synced to central Dashboard.`,
+          'success'
+        );
+        return;
+      }
+
+      const generatedToken = await generateTokenSafely();
+
       const accountPayload: Omit<AdvertiserAccount, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
         accountCode: cleanCode,
         advertiserName: cleanName,
         businessIdentifier: businessIdentifier.trim(),
-        email: email.trim(),
+        email: cleanEmail,
         status,
         verificationStatus: 'PENDING_CONFIRMATION',
         availabilityStatus: status === 'ACTIVE' ? 'AVAILABLE' : 'PAUSED',
@@ -671,7 +840,13 @@ export function AccountsView({
       setAccountCode('');
       setAdvertiserName('');
       setBusinessIdentifier('');
+      setMegaPassword('');
       setEmail('');
+      setGmailPassword('');
+      setUsMailEmail('');
+      setUsMailPassword('');
+      setAssignedIpAddress('');
+      setProxyReference('');
       setMobileNumber('');
       setAgeInput('');
       setProfilePhotoUrl('');
@@ -1953,31 +2128,151 @@ export function AccountsView({
                   />
                 </label>
               </div>
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Advertiser Name</span>
-                <input
-                  required
-                  minLength={2}
-                  maxLength={120}
-                  value={advertiserName}
-                  onChange={(e) => setAdvertiserName(e.target.value)}
-                  placeholder="Authorized Advertiser Display Name"
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Associated Email</span>
-                <input
-                  required
-                  type="email"
-                  minLength={5}
-                  maxLength={160}
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="advertiser@example.com"
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                />
-              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Advertiser Name *</span>
+                  <input
+                    required
+                    minLength={2}
+                    maxLength={120}
+                    value={advertiserName}
+                    onChange={(e) => setAdvertiserName(e.target.value)}
+                    placeholder="Authorized Advertiser Display Name"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400 flex items-center gap-1">
+                    <Lock className="w-3 h-3 text-rose-500" />
+                    <span>Account Password (Encrypted)</span>
+                  </span>
+                  <div className="relative">
+                    <input
+                      type={showModalPasswords.mega ? 'text' : 'password'}
+                      value={megaPassword}
+                      onChange={(e) => setMegaPassword(e.target.value)}
+                      placeholder="Captured & shown on Dashboard"
+                      className="w-full pl-3 pr-16 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowModalPasswords((prev) => ({ ...prev, mega: !prev.mega }))}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                    >
+                      {showModalPasswords.mega ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      <span>{showModalPasswords.mega ? 'Hide' : 'Show'}</span>
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Gmail / Primary Email *</span>
+                  <input
+                    required
+                    type="email"
+                    minLength={5}
+                    maxLength={160}
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="advertiser@gmail.com"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Gmail Password (Optional, Encrypted)
+                  </span>
+                  <div className="relative">
+                    <input
+                      type={showModalPasswords.gmail ? 'text' : 'password'}
+                      value={gmailPassword}
+                      onChange={(e) => setGmailPassword(e.target.value)}
+                      placeholder="AES-256-GCM encrypted"
+                      className="w-full pl-3 pr-16 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowModalPasswords((prev) => ({ ...prev, gmail: !prev.gmail }))}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                    >
+                      {showModalPasswords.gmail ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      <span>{showModalPasswords.gmail ? 'Hide' : 'Show'}</span>
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">US Mail Email (Optional)</span>
+                  <input
+                    type="email"
+                    maxLength={160}
+                    value={usMailEmail}
+                    onChange={(e) => setUsMailEmail(e.target.value)}
+                    placeholder="Auto-paired @usmail.com if blank"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    US Mail Password (Optional, Encrypted)
+                  </span>
+                  <div className="relative">
+                    <input
+                      type={showModalPasswords.usMail ? 'text' : 'password'}
+                      value={usMailPassword}
+                      onChange={(e) => setUsMailPassword(e.target.value)}
+                      placeholder="AES-256-GCM encrypted"
+                      className="w-full pl-3 pr-16 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowModalPasswords((prev) => ({ ...prev, usMail: !prev.usMail }))}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                    >
+                      {showModalPasswords.usMail ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      <span>{showModalPasswords.usMail ? 'Hide' : 'Show'}</span>
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400 flex items-center justify-between">
+                    <span>Unique Proxy IP</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssignedIpAddress(nextUniqueProxy.ipAddress);
+                        setProxyReference(nextUniqueProxy.proxyReference);
+                      }}
+                      className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Unique</span>
+                    </button>
+                  </span>
+                  <input
+                    value={assignedIpAddress}
+                    onChange={(e) => setAssignedIpAddress(e.target.value)}
+                    placeholder="198.51.100.41"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Proxy Ref #</span>
+                  <input
+                    value={proxyReference}
+                    onChange={(e) => setProxyReference(e.target.value)}
+                    placeholder="5954"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label className="block space-y-1 sm:col-span-2">
                   <span className="text-xs font-medium text-slate-600 dark:text-slate-400">

@@ -18,7 +18,8 @@ import {
 import { StatusLabel } from './StatusLabel.tsx';
 import { TokensBadge } from './TokensBadge.tsx';
 import { US_STATES, getCitiesByState } from '../data/usLocations.ts';
-import { apiFetch } from '../lib/apiClient.ts';
+import { apiFetch, isApiBackendConfigured, isBackendUnavailableError } from '../lib/apiClient.ts';
+import { generateClientProfileToken } from '../lib/clientCredentialVault.ts';
 import { getVariedStarterTokenBalance } from '../lib/csvUtils.ts';
 import { DISPLAY_COLORS } from '../lib/displayStyles.ts';
 import {
@@ -353,7 +354,7 @@ export function AccountDetailDrawer({
     }
     setGeneratingToken(true);
     try {
-      const generated = await apiFetch<{
+      let generated: {
         plaintextTokenOnce: string;
         tokenPrefix: string;
         tokenHash: string;
@@ -362,10 +363,20 @@ export function AccountDetailDrawer({
         neverExpires: boolean;
         validityDays: number | null;
         rateLimitPerMin: number;
-      }>('/api/tokens/generate', {
-        method: 'POST',
-        body: JSON.stringify({ expirationType: 'NEVER_EXPIRES', neverExpires: true }),
-      });
+      };
+      if (isApiBackendConfigured()) {
+        try {
+          generated = await apiFetch('/api/tokens/generate', {
+            method: 'POST',
+            body: JSON.stringify({ expirationType: 'NEVER_EXPIRES', neverExpires: true }),
+          });
+        } catch (err) {
+          if (!isBackendUnavailableError(err)) throw err;
+          generated = await generateClientProfileToken();
+        }
+      } else {
+        generated = await generateClientProfileToken();
+      }
 
       if (onSaveProfileTokenCredential) {
         await onSaveProfileTokenCredential({

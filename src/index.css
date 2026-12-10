@@ -119,6 +119,71 @@
   scrollbar-color: rgba(71, 85, 105, 0.55) transparent;
 }
 
+/* Subtle compositor-only pulse animations for active US residency status badges */
+@keyframes residencyBadgeHalo {
+  0% {
+    transform: scale3d(1, 1, 1);
+    opacity: 0.58;
+  }
+  70% {
+    transform: scale3d(1.04, 1.18, 1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale3d(1.04, 1.18, 1);
+    opacity: 0;
+  }
+}
+
+@keyframes residencyDotHalo {
+  0% {
+    transform: scale3d(1, 1, 1);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale3d(2.35, 2.35, 1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale3d(2.35, 2.35, 1);
+    opacity: 0;
+  }
+}
+
+.residency-pulse-badge {
+  position: relative;
+  isolation: isolate;
+}
+
+.residency-pulse-badge::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1.5px solid rgba(16, 185, 129, 0.55);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: residencyBadgeHalo 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.residency-pulse-dot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.residency-pulse-dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: currentColor;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: residencyDotHalo 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -127,5 +192,11 @@
   *, *::before, *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+
+  .residency-pulse-badge::after,
+  .residency-pulse-dot::after {
+    animation: none !important;
+    opacity: 0 !important;
   }
 }

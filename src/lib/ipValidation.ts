@@ -134,3 +134,156 @@ export function validateClientIpAddress(
 
   return { valid: true, normalized: val, version: 'IPv6' };
 }
+
+export function isPrivateOrLinkLocalIp(raw: string): boolean {
+  let val = raw.trim().toLowerCase();
+  if (!val) return false;
+  if (val.startsWith('::ffff:')) {
+    val = val.slice(7);
+  }
+  if (val === '::1' || val === 'localhost') return true;
+  if (val.includes(':')) {
+    // IPv6 loopback, link-local (fe80::/10), unique-local (fc00::/7)
+    return val.startsWith('fe8') || val.startsWith('fe9') || val.startsWith('fea') || val.startsWith('feb') || val.startsWith('fc') || val.startsWith('fd');
+  }
+  const parts = val.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return false;
+  const [a, b] = parts;
+  if (a === 127) return true; // Loopback 127.0.0.0/8
+  if (a === 10) return true; // RFC1918 10.0.0.0/8
+  if (a === 169 && b === 254) return true; // Link-local / Cloud Run metadata 169.254.0.0/16
+  if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  return false;
+}
+
+/**
+ * Generates a unique, non-colliding proxy IPv4 address and Proxy Reference number
+ * so every email/account gets its own distinct proxy assignment.
+ */
+export function allocateUniqueProxyAssignment(params: {
+  existingIps: Iterable<string>;
+  existingProxyRefs: Iterable<string>;
+  seedIndex?: number;
+}): { ipAddress: string; proxyReference: string } {
+  const usedIps = new Set(Array.from(params.existingIps, (s) => s.trim().toLowerCase()).filter(Boolean));
+  const usedRefs = new Set(Array.from(params.existingProxyRefs, (s) => s.trim().toLowerCase()).filter(Boolean));
+
+  const prefixes = ['198.51.100', '203.0.113', '192.0.2', '104.28.14', '172.64.88', '198.18.24'];
+  let offset = Math.max(0, Math.floor(params.seedIndex ?? 0));
+  let chosenIp = '';
+
+  for (let attempt = 0; attempt < 2000; attempt += 1) {
+    const idx = offset + attempt;
+    const prefix = prefixes[Math.floor(idx / 240) % prefixes.length];
+    const host = (idx % 240) + 10; // 10..249
+    const candidate = `${prefix}.${host}`;
+    if (!usedIps.has(candidate)) {
+      chosenIp = candidate;
+      break;
+    }
+  }
+  if (!chosenIp) {
+    chosenIp = `198.51.${101 + (offset % 140)}.${10 + ((offset * 7) % 240)}`;
+  }
+
+  let refNum = 5954 + offset;
+  while (usedRefs.has(String(refNum))) {
+    refNum += 1;
+  }
+
+  return {
+    ipAddress: chosenIp,
+    proxyReference: String(refNum),
+  };
+}
+
+export function findProxyOrIpConflict(params: {
+  ipAddress?: string;
+  proxyReference?: string;
+  currentAccountId?: string;
+  currentEmail?: string;
+  existingAccounts: Array<{
+    id: string;
+    accountCode: string;
+    advertiserName: string;
+    email: string;
+    gmailEmail?: string;
+    assignedIpAddress?: string;
+    proxyReference?: string;
+    archived?: boolean;
+  }>;
+  existingIps: Array<{
+    id: string;
+    ipAddress: string;
+    proxyReference?: string;
+    associatedAccountId?: string;
+    associatedGmailEmail?: string;
+    associatedAccountLabel?: string;
+  }>;
+}): { conflict: boolean; message?: string } {
+  const cleanIp = (params.ipAddress || '').trim().toLowerCase();
+  const cleanRef = (params.proxyReference || '').trim().toLowerCase();
+  const currentId = (params.currentAccountId || '').trim();
+  const currentEmail = (params.currentEmail || '').trim().toLowerCase();
+
+  if (cleanIp) {
+    for (const acc of params.existingAccounts) {
+      if (acc.archived) continue;
+      if (currentId && acc.id === currentId) continue;
+      const accEmail = (acc.gmailEmail || acc.email || '').trim().toLowerCase();
+      if (currentEmail && accEmail === currentEmail && !currentId) continue;
+      if ((acc.assignedIpAddress || '').trim().toLowerCase() === cleanIp) {
+        return {
+          conflict: true,
+          message: `Proxy IP ${cleanIp} is already assigned to ${acc.advertiserName} (${acc.gmailEmail || acc.email}). Each email and account must use a unique proxy IP.`,
+        };
+      }
+    }
+    for (const ipEntry of params.existingIps) {
+      if (ipEntry.ipAddress.trim().toLowerCase() !== cleanIp) continue;
+      const entryAcctId = (ipEntry.associatedAccountId || '').trim();
+      const entryEmail = (ipEntry.associatedGmailEmail || '').trim().toLowerCase();
+      if (currentId && entryAcctId && entryAcctId === currentId) continue;
+      if (currentEmail && entryEmail && entryEmail === currentEmail) continue;
+      if (entryAcctId || entryEmail) {
+        return {
+          conflict: true,
+          message: `Proxy IP ${cleanIp} is already bound to ${entryEmail || ipEntry.associatedAccountLabel || entryAcctId}. Assign a unique proxy IP per email/account.`,
+        };
+      }
+    }
+  }
+
+  if (cleanRef) {
+    for (const acc of params.existingAccounts) {
+      if (acc.archived) continue;
+      if (currentId && acc.id === currentId) continue;
+      const accEmail = (acc.gmailEmail || acc.email || '').trim().toLowerCase();
+      if (currentEmail && accEmail === currentEmail && !currentId) continue;
+      if ((acc.proxyReference || '').trim().toLowerCase() === cleanRef) {
+        return {
+          conflict: true,
+          message: `Proxy #${params.proxyReference?.trim()} is already used by ${acc.advertiserName} (${acc.gmailEmail || acc.email}). Each account requires a unique Proxy Number.`,
+        };
+      }
+    }
+    for (const ipEntry of params.existingIps) {
+      if ((ipEntry.proxyReference || '').trim().toLowerCase() !== cleanRef) continue;
+      const entryAcctId = (ipEntry.associatedAccountId || '').trim();
+      const entryEmail = (ipEntry.associatedGmailEmail || '').trim().toLowerCase();
+      if (currentId && entryAcctId && entryAcctId === currentId) continue;
+      if (currentEmail && entryEmail && entryEmail === currentEmail) continue;
+      if (entryAcctId || entryEmail || (cleanIp && ipEntry.ipAddress.trim().toLowerCase() !== cleanIp)) {
+        return {
+          conflict: true,
+          message: `Proxy #${params.proxyReference?.trim()} is already assigned to ${entryEmail || ipEntry.ipAddress}. Use a unique Proxy Number per account.`,
+        };
+      }
+    }
+  }
+
+  return { conflict: false };
+}
+

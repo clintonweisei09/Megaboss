@@ -84,7 +84,7 @@ service cloud.firestore {
           'status', 'verificationStatus', 'availabilityStatus',
           'primaryState', 'primaryCity', 'targetZip', 'environment',
           'tokenBalance', 'profileTokenPrefix', 'age', 'mobileNumber', 'profilePhotoUrl',
-          'notes', 'lastSyncedAt',
+          'notes', 'lastSyncedAt', 'megaCredentialId',
           'gmailAccountId', 'gmailProvider', 'gmailEmail', 'gmailCredentialId',
           'usMailAccountId', 'usMailEmail', 'usMailCredentialId',
           'assignedIpId', 'assignedIpAddress', 'proxyReference', 'ipRestrictionEnabled', 'archived',
@@ -124,6 +124,7 @@ service cloud.firestore {
         )) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
         (!('lastSyncedAt' in data) || (data.lastSyncedAt is string && data.lastSyncedAt.size() <= 64)) &&
+        (!('megaCredentialId' in data) || (data.megaCredentialId is string && data.megaCredentialId.size() <= 128)) &&
         (!('gmailAccountId' in data) || (data.gmailAccountId is string && data.gmailAccountId.size() <= 128)) &&
         (!('gmailProvider' in data) || (data.gmailProvider is string && data.gmailProvider.size() <= 80)) &&
         (!('gmailEmail' in data) || (data.gmailEmail is string && data.gmailEmail.size() <= 160)) &&

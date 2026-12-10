@@ -78,12 +78,14 @@ describe('Firestore Security Rules & Blueprint Invariants (Single-Admin Lock)', 
     expect(autoLogBlock).toContain('allow update, delete: if false;');
   });
 
-  it('validates non-secret advertiser profile tokenBalance and profileTokenPrefix in rules and blueprint', () => {
+  it('validates non-secret advertiser profile tokenBalance, profileTokenPrefix, and megaCredentialId in rules and blueprint', () => {
     expect(rulesContent).toContain("'tokenBalance'");
     expect(rulesContent).toContain("'profileTokenPrefix'");
+    expect(rulesContent).toContain("'megaCredentialId'");
     const accountProps = blueprint.entities.AdvertiserAccount.properties;
     expect(accountProps.tokenBalance).toBeDefined();
     expect(accountProps.profileTokenPrefix).toBeDefined();
+    expect(accountProps.megaCredentialId).toBeDefined();
   });
 
   it('restricts all user signup role assignment to read-only subscriber and blocks promotion of other users', () => {

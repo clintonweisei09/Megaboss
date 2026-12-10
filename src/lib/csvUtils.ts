@@ -1180,3 +1180,242 @@ export function buildStarterWomenSeekMenAd(input: {
     environment: input.environment,
   };
 }
+
+export interface DashboardImportRow {
+  accountCode: string;
+  advertiserName: string;
+  businessIdentifier: string;
+  gmailEmail: string;
+  gmailProvider: string;
+  gmailPassword?: string;
+  megaPassword?: string;
+  usMailEmail: string;
+  usMailPassword?: string;
+  assignedIpAddress?: string;
+  proxyReference?: string;
+  status: AccountStatus;
+  primaryState: string;
+  primaryCity: string;
+  targetZip: string;
+  mobileNumber?: string;
+  environment: EnvironmentMode;
+  notes: string;
+}
+
+export interface DashboardImportParseResult {
+  validRows: DashboardImportRow[];
+  errors: string[];
+  warnings: string[];
+}
+
+export const DASHBOARD_SAMPLE_CSV = [
+  'gmailEmail,gmailPassword,usMailEmail,usMailPassword,advertiserName,accountCode,assignedIpAddress,proxyReference,primaryState,primaryCity,targetZip,status',
+  'amber.lane.ny@gmail.com,VaultPass!2026,amber.lane.ny@usmail.com,UsMailPass!2026,Amber Lane Studio,MP-IMP-101,198.51.100.41,5954,NY,New York City,10019,ACTIVE',
+  'chloe.hart.fl@gmail.com,VaultPass!2027,chloe.hart.fl@usmail.com,UsMailPass!2027,Chloe Hart VIP,MP-IMP-102,198.51.100.42,5955,FL,Miami,33131,ACTIVE',
+].join('\n');
+
+export function parseDashboardImportRows(
+  rawText: string,
+  options?: { defaultEnvironment?: EnvironmentMode; maxRows?: number }
+): DashboardImportParseResult {
+  if (!rawText || !rawText.trim()) {
+    return {
+      validRows: [],
+      errors: ['Paste account rows or upload a CSV/TSV/TXT file first.'],
+      warnings: [],
+    };
+  }
+  if (rawText.startsWith('PK\u0003\u0004') || rawText.startsWith('\u00d0\u00cf\u0011\u00e0')) {
+    return {
+      validRows: [],
+      errors: ['Binary Excel (.xlsx/.xls) files are not supported directly. Export as UTF-8 CSV first.'],
+      warnings: [],
+    };
+  }
+
+  const maxRows = options?.maxRows ?? 100;
+  const defaultEnv: EnvironmentMode = options?.defaultEnvironment || 'production';
+  const { rows } = parseCsvMatrix(rawText);
+  if (rows.length === 0) {
+    return { validRows: [], errors: ['No rows found in import input.'], warnings: [] };
+  }
+
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  const validRows: DashboardImportRow[] = [];
+
+  const firstRowHasEmail = rows[0].some((cell) => Boolean(extractEmailFromCell(cell)));
+  const normalizedHeaders = firstRowHasEmail ? [] : rows[0].map(normalizeHeaderKey);
+  const startRowIdx = firstRowHasEmail ? 0 : 1;
+
+  if (!firstRowHasEmail && rows.length < 2) {
+    return {
+      validRows: [],
+      errors: ['Header row found without any data rows below it.'],
+      warnings: [],
+    };
+  }
+
+  const findHeader = (candidates: string[]): number => {
+    for (const alias of candidates) {
+      const idx = normalizedHeaders.indexOf(alias);
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+
+  let gmailCol = findHeader([
+    'gmailemail',
+    'gmail',
+    'email',
+    'emailaddress',
+    'primaryemail',
+    'googleemail',
+    'mail',
+  ]);
+  let gmailPassCol = findHeader(['gmailpassword', 'password', 'gmailpwd', 'gmailpass', 'pwd', 'pass']);
+  let megaPassCol = findHeader(['megapassword', 'accountpassword', 'megapwd', 'megapass']);
+  let usMailCol = findHeader(['usmailemail', 'usmail', 'usmailaccount', 'secondaryemail']);
+  let usMailPassCol = findHeader(['usmailpassword', 'usmailpwd', 'usmailpass', 'password2']);
+  let nameCol = findHeader(['advertisername', 'name', 'megapersonalsaccount', 'megapersonals', 'accountname', 'profilename']);
+  let codeCol = findHeader(['accountcode', 'code', 'accountid', 'profileid']);
+  let ipCol = findHeader(['assignedipaddress', 'ipaddress', 'ip', 'proxyip']);
+  let proxyRefCol = findHeader(['proxyreference', 'proxyref', 'proxynumber', 'proxy']);
+  let stateCol = findHeader(['primarystate', 'state', 'usstate', 'st']);
+  let cityCol = findHeader(['primarycity', 'city', 'location']);
+  let zipCol = findHeader(['targetzip', 'zip', 'zipcode', 'postalcode']);
+  let phoneCol = findHeader(['mobilenumber', 'phone', 'mobile']);
+  let statusCol = findHeader(['status', 'accountstatus']);
+  let envCol = findHeader(['environment', 'env']);
+  let notesCol = findHeader(['notes', 'note']);
+
+  if (firstRowHasEmail) {
+    // Headerless support: infer email column(s) and optional password/IP columns
+    const first = rows[0];
+    const firstEmailIdx = first.findIndex((c) => Boolean(extractEmailFromCell(c)));
+    gmailCol = firstEmailIdx >= 0 ? firstEmailIdx : 0;
+    if (first.length >= 2) {
+      const secondEmail = extractEmailFromCell(first[1] || '');
+      if (secondEmail) {
+        usMailCol = 1;
+      } else {
+        gmailPassCol = 1;
+      }
+    }
+    if (first.length >= 3) {
+      const thirdEmail = extractEmailFromCell(first[2] || '');
+      if (thirdEmail && usMailCol < 0) usMailCol = 2;
+    }
+    if (first.length >= 4 && usMailCol === 2 && !extractEmailFromCell(first[3] || '')) {
+      usMailPassCol = 3;
+    }
+    warnings.push('No header line detected — imported using automatic email, password set, and proxy defaults.');
+  } else if (gmailCol < 0) {
+    // Scan first 10 data rows for emails in any column
+    const sample = rows.slice(startRowIdx, startRowIdx + 10);
+    const maxCols = sample.reduce((m, r) => Math.max(m, r.length), 0);
+    for (let c = 0; c < maxCols; c += 1) {
+      if (sample.some((r) => Boolean(extractEmailFromCell(r[c] || '')))) {
+        gmailCol = c;
+        break;
+      }
+    }
+    if (gmailCol < 0) {
+      return {
+        validRows: [],
+        errors: ['Could not find a Gmail / email column. Include a "gmailEmail" or "email" column header.'],
+        warnings: [],
+      };
+    }
+  }
+
+  const dataRows = rows.slice(startRowIdx, startRowIdx + maxRows);
+  if (rows.length - startRowIdx > maxRows) {
+    warnings.push(`Import capped to first ${maxRows} rows per batch.`);
+  }
+
+  const seenEmails = new Set<string>();
+  const getCell = (cols: string[], idx: number): string => (idx >= 0 ? (cols[idx] || '').trim() : '');
+
+  dataRows.forEach((cols, idx) => {
+    const lineNum = startRowIdx + idx + 1;
+    const rawGmail = getCell(cols, gmailCol);
+    const gmailEmail = extractEmailFromCell(rawGmail).slice(0, 160);
+    if (!gmailEmail || !EMAIL_STRICT_REGEX.test(gmailEmail)) {
+      errors.push(`Row ${lineNum}: Invalid or missing Gmail email "${rawGmail}".`);
+      return;
+    }
+    const lowerEmail = gmailEmail.toLowerCase();
+    if (seenEmails.has(lowerEmail)) {
+      errors.push(`Row ${lineNum}: Duplicate email "${gmailEmail}" within import file.`);
+      return;
+    }
+    seenEmails.add(lowerEmail);
+
+    const gmailDomain = gmailEmail.split('@')[1] || 'gmail.com';
+    const localPart = gmailEmail.split('@')[0] || `acct${idx + 1}`;
+
+    let accountCode = getCell(cols, codeCol);
+    if (!accountCode) {
+      accountCode = deriveAccountCode(gmailEmail, idx + 1);
+    } else {
+      accountCode = accountCode.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+      if (accountCode.length < 3) accountCode = deriveAccountCode(gmailEmail, idx + 1);
+    }
+
+    const advertiserName = (getCell(cols, nameCol) || deriveNameFromEmail(gmailEmail, idx + 1)).slice(0, 120);
+    const rawUsMail = getCell(cols, usMailCol);
+    const extractedUsMail = extractEmailFromCell(rawUsMail);
+    const usMailEmail = extractedUsMail || `${localPart.replace(/[^a-zA-Z0-9._-]/g, '') || `user${idx + 1}`}@usmail.com`;
+
+    const gmailPassword = getCell(cols, gmailPassCol).slice(0, 200) || undefined;
+    const megaPassword = getCell(cols, megaPassCol).slice(0, 200) || undefined;
+    const usMailPassword = getCell(cols, usMailPassCol).slice(0, 200) || undefined;
+    const assignedIpAddress = getCell(cols, ipCol) || undefined;
+    const proxyReference = getCell(cols, proxyRefCol).slice(0, 60) || undefined;
+
+    const rawCity = getCell(cols, cityCol).slice(0, 80);
+    const rawState = getCell(cols, stateCol);
+    const primaryState = (rawState ? resolveUsStateCode(rawState) : inferStateFromCity(rawCity)) || 'NY';
+    const cityDefaults = getDefaultCityAndZip(primaryState, rawCity);
+    const primaryCity = rawCity || cityDefaults.city;
+    const rawZip = normalizeZip(getCell(cols, zipCol));
+    const targetZip = /^\d{5}(-\d{4})?$/.test(rawZip) ? rawZip : cityDefaults.zip;
+
+    const statusRaw = getCell(cols, statusCol).toUpperCase().replace(/\s+/g, '_');
+    const status: AccountStatus = VALID_STATUSES.includes(statusRaw as AccountStatus)
+      ? (statusRaw as AccountStatus)
+      : 'ACTIVE';
+
+    const envRaw = getCell(cols, envCol).toLowerCase().replace(/\s+/g, '_');
+    const environment: EnvironmentMode =
+      envRaw === 'demo_sandbox' || envRaw === 'sandbox' ? 'demo_sandbox' : defaultEnv;
+
+    const mobileNumber = getCell(cols, phoneCol).slice(0, 24) || undefined;
+    const notes = getCell(cols, notesCol).slice(0, 500) || 'Imported via Dashboard Account Importer';
+
+    validRows.push({
+      accountCode,
+      advertiserName,
+      businessIdentifier: `BIZ-${primaryState}-${String(100 + idx + 1)}`,
+      gmailEmail,
+      gmailProvider: gmailDomain,
+      ...(gmailPassword ? { gmailPassword } : {}),
+      ...(megaPassword ? { megaPassword } : {}),
+      usMailEmail,
+      ...(usMailPassword ? { usMailPassword } : {}),
+      ...(assignedIpAddress ? { assignedIpAddress } : {}),
+      ...(proxyReference ? { proxyReference } : {}),
+      status,
+      primaryState,
+      primaryCity,
+      targetZip,
+      ...(mobileNumber ? { mobileNumber } : {}),
+      environment,
+      notes,
+    });
+  });
+
+  return { validRows, errors, warnings };
+}
+

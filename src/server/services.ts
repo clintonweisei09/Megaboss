@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { allocateUniqueProxyAssignment } from '../lib/ipValidation.ts';
 import type { AutomationTaskType, TokenExpirationType } from '../types/megamanager.ts';
-import { validateIpAddress } from './ipAuthService.ts';
+import { getIpSecuritySnapshot, validateIpAddress } from './ipAuthService.ts';
 
 export interface GeneratedTokenPayload {
   plaintextTokenOnce: string;
@@ -551,6 +552,13 @@ export function prepareBulkOnboardingBatch(
     };
   }
 
+  const snapshot = getIpSecuritySnapshot();
+  const usedIps = new Set<string>(snapshot.entries.map((e) => e.ipAddress.toLowerCase()));
+  const usedRefs = new Set<string>(
+    snapshot.entries.map((e) => (e.proxyReference || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const seenEmails = new Set<string>();
+
   const accepted: PreparedBulkOnboardingItem[] = [];
   const rejected: Array<{ rowIndex: number; email: string; accountCode: string; reason: string }> = [];
 
@@ -562,9 +570,14 @@ export function prepareBulkOnboardingBatch(
     const cleanCity = String(raw.primaryCity || 'New York City').trim().slice(0, 80);
     const cleanZip = String(raw.targetZip || '10019').trim().slice(0, 10);
     const rawIp = String(raw.ipAddress || '').trim();
+    const rawProxyRef = String(raw.proxyReference || '').trim().slice(0, 60);
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       rejected.push({ rowIndex: idx + 1, email: cleanEmail, accountCode: cleanCode, reason: 'Invalid email address.' });
+      return;
+    }
+    if (seenEmails.has(cleanEmail)) {
+      rejected.push({ rowIndex: idx + 1, email: cleanEmail, accountCode: cleanCode, reason: `Duplicate email ${cleanEmail} in batch.` });
       return;
     }
     if (cleanName.length < 2) {
@@ -576,8 +589,10 @@ export function prepareBulkOnboardingBatch(
       return;
     }
 
-    let normalizedIp: string | undefined;
-    let ipVersion: 'IPv4' | 'IPv6' | undefined;
+    let normalizedIp: string;
+    let ipVersion: 'IPv4' | 'IPv6';
+    let proxyRef: string;
+
     if (rawIp) {
       const ipCheck = validateIpAddress(rawIp);
       if (!ipCheck.valid || ipCheck.version === 'UNKNOWN') {
@@ -589,8 +604,59 @@ export function prepareBulkOnboardingBatch(
         });
         return;
       }
+      if (usedIps.has(ipCheck.normalized.toLowerCase())) {
+        rejected.push({
+          rowIndex: idx + 1,
+          email: cleanEmail,
+          accountCode: cleanCode,
+          reason: `Proxy IP ${ipCheck.normalized} is already used by another account/email. Each email must have a unique proxy IP.`,
+        });
+        return;
+      }
       normalizedIp = ipCheck.normalized;
       ipVersion = ipCheck.version;
+    } else {
+      const auto = allocateUniqueProxyAssignment({
+        existingIps: usedIps,
+        existingProxyRefs: usedRefs,
+        seedIndex: idx + snapshot.entries.length,
+      });
+      normalizedIp = auto.ipAddress;
+      ipVersion = 'IPv4';
+      proxyRef = rawProxyRef || auto.proxyReference;
+    }
+
+    if (!rawIp) {
+      // proxyRef already assigned above (or custom rawProxyRef)
+      if (rawProxyRef && usedRefs.has(rawProxyRef.toLowerCase())) {
+        rejected.push({
+          rowIndex: idx + 1,
+          email: cleanEmail,
+          accountCode: cleanCode,
+          reason: `Proxy #${rawProxyRef} is already assigned to another account. Use a unique Proxy Number.`,
+        });
+        return;
+      }
+    } else {
+      if (rawProxyRef) {
+        if (usedRefs.has(rawProxyRef.toLowerCase())) {
+          rejected.push({
+            rowIndex: idx + 1,
+            email: cleanEmail,
+            accountCode: cleanCode,
+            reason: `Proxy #${rawProxyRef} is already assigned to another account. Use a unique Proxy Number.`,
+          });
+          return;
+        }
+        proxyRef = rawProxyRef;
+      } else {
+        const auto = allocateUniqueProxyAssignment({
+          existingIps: usedIps,
+          existingProxyRefs: usedRefs,
+          seedIndex: idx + snapshot.entries.length,
+        });
+        proxyRef = auto.proxyReference;
+      }
     }
 
     const adTitle = `${cleanName} — Verified Companion in ${cleanCity}, ${cleanState}`.slice(0, 140);
@@ -606,6 +672,10 @@ export function prepareBulkOnboardingBatch(
       });
       return;
     }
+
+    seenEmails.add(cleanEmail);
+    usedIps.add(normalizedIp.toLowerCase());
+    usedRefs.add(proxyRef!.toLowerCase());
 
     const profileToken = generateInternalToken({
       expirationType: 'NEVER_EXPIRES',
@@ -625,7 +695,7 @@ export function prepareBulkOnboardingBatch(
       mobileNumber: raw.mobileNumber ? String(raw.mobileNumber).trim().slice(0, 24) : undefined,
       ipAddress: normalizedIp,
       ipVersion,
-      proxyReference: raw.proxyReference ? String(raw.proxyReference).trim().slice(0, 60) : undefined,
+      proxyReference: proxyRef!,
       profileToken,
       starterAdDraft: {
         title: adTitle,

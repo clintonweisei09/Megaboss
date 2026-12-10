@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Plus,
+  Upload,
   Download,
   RefreshCw,
   Search,
@@ -26,12 +27,28 @@ import {
   Copy,
   Check,
   Megaphone,
+  Sparkles,
+  AlertTriangle,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { US_STATES, getCitiesByState } from '../data/usLocations.ts';
-import { exportAccountsToCsv } from '../lib/csvUtils.ts';
+import {
+  DASHBOARD_SAMPLE_CSV,
+  exportAccountsToCsv,
+  parseDashboardImportRows,
+  type DashboardImportRow,
+} from '../lib/csvUtils.ts';
 import { ADMIN_ONLY_ERROR_MESSAGE } from '../lib/accessControl.ts';
-import { validateClientIpAddress } from '../lib/ipValidation.ts';
+import {
+  allocateUniqueProxyAssignment,
+  findProxyOrIpConflict,
+  validateClientIpAddress,
+} from '../lib/ipValidation.ts';
+import {
+  buildProxyMapNodes,
+  summarizeRegionalResidency,
+} from '../lib/usResidencyMap.ts';
 import type {
   AccountStatus,
   Advertisement,
@@ -55,6 +72,12 @@ export interface CompleteAccountCreatedResult {
   starterAdId?: string;
 }
 
+export interface DashboardImportResult {
+  importedCount: number;
+  skipped: Array<{ email: string; reason: string }>;
+  createdSummaries: CompleteAccountCreatedResult[];
+}
+
 interface DashboardViewProps {
   accounts: AdvertiserAccount[];
   gmailAccounts: GmailAccountRecord[];
@@ -67,10 +90,22 @@ interface DashboardViewProps {
   ipAccessLogs: IpAccessLogRecord[];
   canEdit: boolean;
   clientIp?: string;
+  clientCountryCode?: string;
+  clientLocationLabel?: string;
+  isUsResident?: boolean;
   onNavigate: (section: NavSection) => void;
   onRefreshWorkspace: () => Promise<void>;
   onCreateCompleteAccount: (input: CompleteAccountFormInput) => Promise<CompleteAccountCreatedResult | void>;
   onUpdateCompleteAccount: (account: AdvertiserAccount, input: CompleteAccountFormInput) => Promise<void>;
+  onImportDashboardAccounts?: (
+    rows: DashboardImportRow[],
+    options: { autoAssignUniqueProxies: boolean; sealProvidedPasswords: boolean }
+  ) => Promise<DashboardImportResult>;
+  onQuickSetAccountPassword?: (
+    account: AdvertiserAccount,
+    kind: 'GMAIL' | 'US_MAIL' | 'MEGA',
+    plaintext: string
+  ) => Promise<void>;
   onDeleteAccount: (account: AdvertiserAccount) => Promise<void>;
   onAutoPostStarterAd?: (account: AdvertiserAccount) => Promise<string>;
   onRevealCredential: (credentialId: string) => Promise<string>;
@@ -82,6 +117,7 @@ export interface CompleteAccountFormInput {
   accountCode: string;
   advertiserName: string;
   businessIdentifier: string;
+  megaPassword?: string;
   gmailEmail: string;
   gmailProvider: string;
   gmailPassword?: string;
@@ -96,6 +132,10 @@ export interface CompleteAccountFormInput {
   primaryCity: string;
   targetZip: string;
   mobileNumber: string;
+  age?: number;
+  profilePhotoUrl?: string;
+  tokenBalance?: number;
+  autoPostWomenSeekMen?: boolean;
   environment: EnvironmentMode;
   notes: string;
 }
@@ -176,10 +216,15 @@ export function DashboardView({
   ipAccessLogs,
   canEdit,
   clientIp,
+  clientCountryCode = 'US',
+  clientLocationLabel,
+  isUsResident = true,
   onNavigate,
   onRefreshWorkspace,
   onCreateCompleteAccount,
   onUpdateCompleteAccount,
+  onImportDashboardAccounts,
+  onQuickSetAccountPassword,
   onDeleteAccount,
   onAutoPostStarterAd,
   onRevealCredential,
@@ -190,12 +235,30 @@ export function DashboardView({
   const [page, setPage] = useState(1);
   const [refreshing, setRefreshing] = useState(false);
 
-  // One-by-one authorized credential reveal state (in memory only)
+  // Authorized credential reveal state (in memory only)
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
   const [revealingKey, setRevealingKey] = useState<string | null>(null);
+  const [revealingPageAll, setRevealingPageAll] = useState(false);
   const [createdSummary, setCreatedSummary] = useState<CompleteAccountCreatedResult | null>(null);
   const [copiedIdTag, setCopiedIdTag] = useState<string | null>(null);
   const [postingStarterAdId, setPostingStarterAdId] = useState(false);
+
+  // Quick Set Password modal
+  const [quickSetTarget, setQuickSetTarget] = useState<{
+    account: AdvertiserAccount;
+    kind: 'GMAIL' | 'US_MAIL' | 'MEGA';
+    emailLabel: string;
+  } | null>(null);
+  const [quickSetValue, setQuickSetValue] = useState('');
+  const [savingQuickSet, setSavingQuickSet] = useState(false);
+
+  // Direct Dashboard Import Accounts modal
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importRawText, setImportRawText] = useState('');
+  const [importAutoProxy, setImportAutoProxy] = useState(true);
+  const [importSealPasswords, setImportSealPasswords] = useState(true);
+  const [importingAccounts, setImportingAccounts] = useState(false);
+  const [lastImportResult, setLastImportResult] = useState<DashboardImportResult | null>(null);
 
   // Add / Edit Account Modal
   const [formModalOpen, setFormModalOpen] = useState(false);
@@ -205,6 +268,7 @@ export function DashboardView({
   const [formCode, setFormCode] = useState('');
   const [formName, setFormName] = useState('');
   const [formBiz, setFormBiz] = useState('');
+  const [formMegaPassword, setFormMegaPassword] = useState('');
   const [formGmailEmail, setFormGmailEmail] = useState('');
   const [formGmailProvider, setFormGmailProvider] = useState('gmail.com');
   const [formGmailPassword, setFormGmailPassword] = useState('');
@@ -221,6 +285,11 @@ export function DashboardView({
   const [formMobile, setFormMobile] = useState('');
   const [formEnv, setFormEnv] = useState<EnvironmentMode>('production');
   const [formNotes, setFormNotes] = useState('');
+  const [showFormPasswords, setShowFormPasswords] = useState<{
+    mega: boolean;
+    gmail: boolean;
+    usMail: boolean;
+  }>({ mega: false, gmail: false, usMail: false });
 
   // Quick View Modal & Delete Confirm
   const [viewAccount, setViewAccount] = useState<AdvertiserAccount | null>(null);
@@ -251,6 +320,19 @@ export function DashboardView({
   const activeAccounts = useMemo(
     () => accounts.filter((a) => !a.archived),
     [accounts]
+  );
+
+  const residencyNodes = useMemo(
+    () =>
+      buildProxyMapNodes(authorizedIps, accounts, {
+        clientCountryCode,
+      }),
+    [authorizedIps, accounts, clientCountryCode]
+  );
+
+  const regionalSummaries = useMemo(
+    () => summarizeRegionalResidency(residencyNodes, clientCountryCode),
+    [residencyNodes, clientCountryCode]
   );
 
   // Dynamic Summary Metrics calculated exclusively from database records (never hardcoded)
@@ -340,6 +422,7 @@ export function DashboardView({
         gmailCredId,
         megaLabel: acc.advertiserName || acc.accountCode,
         megaSub: acc.accountCode,
+        megaCredId: acc.megaCredentialId || '',
         usMailEmail,
         usMailCredId,
         ipAddress,
@@ -434,6 +517,37 @@ export function DashboardView({
     return items.sort((a, b) => b.sortMs - a.sortMs).slice(0, 5);
   }, [auditLogs, ipAccessLogs]);
 
+  const parsedImport = useMemo(
+    () =>
+      importRawText.trim()
+        ? parseDashboardImportRows(importRawText, { defaultEnvironment: 'production', maxRows: 100 })
+        : { validRows: [], errors: [], warnings: [] },
+    [importRawText]
+  );
+
+  const nextUniqueProxyForForm = useMemo(() => {
+    const excludeAcctId = editingAccount?.id;
+    return allocateUniqueProxyAssignment({
+      existingIps: [
+        ...accounts
+          .filter((a) => !a.archived && a.id !== excludeAcctId)
+          .map((a) => a.assignedIpAddress || ''),
+        ...authorizedIps
+          .filter((ip) => ip.associatedAccountId !== excludeAcctId)
+          .map((ip) => ip.ipAddress),
+      ],
+      existingProxyRefs: [
+        ...accounts
+          .filter((a) => !a.archived && a.id !== excludeAcctId)
+          .map((a) => a.proxyReference || ''),
+        ...authorizedIps
+          .filter((ip) => ip.associatedAccountId !== excludeAcctId)
+          .map((ip) => ip.proxyReference || ''),
+      ],
+      seedIndex: accounts.length,
+    });
+  }, [accounts, authorizedIps, editingAccount]);
+
   const openAddModal = () => {
     if (!canEdit) {
       onNotify('Read-Only Subscriber', ADMIN_ONLY_ERROR_MESSAGE, 'warning');
@@ -443,14 +557,15 @@ export function DashboardView({
     setFormCode(`MP-${Date.now().toString().slice(-5)}`);
     setFormName('');
     setFormBiz('');
+    setFormMegaPassword('');
     setFormGmailEmail('');
     setFormGmailProvider('gmail.com');
     setFormGmailPassword('');
     setFormUsMailEmail('');
     setFormUsMailPassword('');
-    setFormIpAddress(clientIp || '');
-    setFormProxyRef('');
-    setFormIpLabel('Primary IP');
+    setFormIpAddress(nextUniqueProxyForForm.ipAddress);
+    setFormProxyRef(nextUniqueProxyForForm.proxyReference);
+    setFormIpLabel('Dedicated Account Proxy');
     setFormIpRestrict(true);
     setFormStatus('ACTIVE');
     setFormState('NY');
@@ -459,6 +574,7 @@ export function DashboardView({
     setFormMobile('');
     setFormEnv('production');
     setFormNotes('');
+    setShowFormPasswords({ mega: false, gmail: false, usMail: false });
     setFormModalOpen(true);
   };
 
@@ -471,6 +587,7 @@ export function DashboardView({
     setFormCode(acc.accountCode);
     setFormName(acc.advertiserName);
     setFormBiz(acc.businessIdentifier);
+    setFormMegaPassword('');
     setFormGmailEmail(acc.gmailEmail || acc.email || '');
     setFormGmailProvider(acc.gmailProvider || 'gmail.com');
     setFormGmailPassword('');
@@ -478,7 +595,7 @@ export function DashboardView({
     setFormUsMailPassword('');
     setFormIpAddress(acc.assignedIpAddress || '');
     setFormProxyRef(acc.proxyReference || '');
-    setFormIpLabel('Assigned IP');
+    setFormIpLabel('Assigned Account Proxy');
     setFormIpRestrict(Boolean(acc.ipRestrictionEnabled));
     setFormStatus(acc.status);
     setFormState(acc.primaryState);
@@ -487,6 +604,7 @@ export function DashboardView({
     setFormMobile(acc.mobileNumber || '');
     setFormEnv(acc.environment);
     setFormNotes(acc.notes || '');
+    setShowFormPasswords({ mega: false, gmail: false, usMail: false });
     setFormModalOpen(true);
   };
 
@@ -509,12 +627,31 @@ export function DashboardView({
       }
       normalizedIp = ipCheck.normalized;
     }
+
+    const conflictCheck = findProxyOrIpConflict({
+      ipAddress: normalizedIp,
+      proxyReference: formProxyRef.trim(),
+      currentAccountId: editingAccount?.id,
+      currentEmail: formGmailEmail.trim(),
+      existingAccounts: accounts,
+      existingIps: authorizedIps,
+    });
+    if (conflictCheck.conflict) {
+      onNotify(
+        'Unique Proxy Required',
+        conflictCheck.message || 'Each email and account must use a unique proxy IP and Proxy Number.',
+        'error'
+      );
+      return;
+    }
+
     setSavingForm(true);
     try {
       const payload: CompleteAccountFormInput = {
         accountCode: formCode.trim(),
         advertiserName: formName.trim(),
         businessIdentifier: (formBiz.trim() || formName.trim() || formCode.trim()).slice(0, 120),
+        megaPassword: formMegaPassword.trim() || undefined,
         gmailEmail: formGmailEmail.trim(),
         gmailProvider: formGmailProvider.trim() || 'gmail.com',
         gmailPassword: formGmailPassword.trim() || undefined,
@@ -522,7 +659,7 @@ export function DashboardView({
         usMailPassword: formUsMailPassword.trim() || undefined,
         assignedIpAddress: normalizedIp,
         proxyReference: formProxyRef.trim() || undefined,
-        ipProxyLabel: formIpLabel.trim() || 'Primary IP',
+        ipProxyLabel: formIpLabel.trim() || 'Dedicated Account Proxy',
         ipRestrictionEnabled: formIpRestrict,
         status: formStatus,
         primaryState: formState,
@@ -540,6 +677,8 @@ export function DashboardView({
         if (result) {
           setCreatedSummary(result);
         }
+        setSearch('');
+        setPage(1);
         onNotify(
           'Account Added',
           result?.starterAdId
@@ -549,6 +688,7 @@ export function DashboardView({
         );
       }
       setFormModalOpen(false);
+      setFormMegaPassword('');
       setFormGmailPassword('');
       setFormUsMailPassword('');
     } catch (err) {
@@ -572,7 +712,7 @@ export function DashboardView({
       return;
     }
     if (!credentialId) {
-      onNotify('No Password Saved', 'Edit this account to save an encrypted password first.', 'info');
+      onNotify('No Password Saved', 'Use Set or Edit to encrypt and store a password for this email.', 'info');
       return;
     }
     setRevealingKey(cacheKey);
@@ -583,6 +723,66 @@ export function DashboardView({
       onNotify('Decrypt Failed', err instanceof Error ? err.message : 'Unable to decrypt password.', 'error');
     } finally {
       setRevealingKey(null);
+    }
+  };
+
+  const pageHasRevealedSecrets = useMemo(
+    () =>
+      paginatedRows.some(
+        (r) =>
+          Boolean(revealedSecrets[`gmail-${r.account.id}`]) ||
+          Boolean(revealedSecrets[`usmail-${r.account.id}`]) ||
+          Boolean(revealedSecrets[`mega-${r.account.id}`])
+      ),
+    [paginatedRows, revealedSecrets]
+  );
+
+  const handleToggleRevealPagePasswords = async () => {
+    if (!canEdit) {
+      onNotify('Read-Only Subscriber', ADMIN_ONLY_ERROR_MESSAGE, 'warning');
+      return;
+    }
+    if (pageHasRevealedSecrets) {
+      setRevealedSecrets({});
+      return;
+    }
+    setRevealingPageAll(true);
+    try {
+      const updates: Record<string, string> = {};
+      for (const row of paginatedRows) {
+        if (row.gmailCredId && !revealedSecrets[`gmail-${row.account.id}`]) {
+          try {
+            updates[`gmail-${row.account.id}`] = await onRevealCredential(row.gmailCredId);
+          } catch {
+            // Skip undecryptable entry
+          }
+        }
+        if (row.usMailCredId && !revealedSecrets[`usmail-${row.account.id}`]) {
+          try {
+            updates[`usmail-${row.account.id}`] = await onRevealCredential(row.usMailCredId);
+          } catch {
+            // Skip undecryptable entry
+          }
+        }
+        if (row.megaCredId && !revealedSecrets[`mega-${row.account.id}`]) {
+          try {
+            updates[`mega-${row.account.id}`] = await onRevealCredential(row.megaCredId);
+          } catch {
+            // Skip undecryptable entry
+          }
+        }
+      }
+      if (Object.keys(updates).length === 0) {
+        onNotify(
+          'No Saved Passwords on Page',
+          'Use "Set" or "Import Accounts" to store AES-256-GCM encrypted password sets first.',
+          'info'
+        );
+      } else {
+        setRevealedSecrets((prev) => ({ ...prev, ...updates }));
+      }
+    } finally {
+      setRevealingPageAll(false);
     }
   };
 
@@ -703,6 +903,74 @@ export function DashboardView({
         </button>
       </div>
 
+      {/* Active US Residency & Proxy Region Status Bar */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl px-4 py-3 shadow-sm flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+          <span
+            className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold tracking-tight ${
+              isUsResident
+                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/90 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/80 residency-pulse-badge'
+                : 'bg-rose-50 text-rose-700 border border-rose-200/90 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800/80'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                isUsResident
+                  ? 'residency-pulse-dot bg-emerald-500 text-emerald-500'
+                  : 'bg-rose-500'
+              }`}
+            />
+            <span>{isUsResident ? 'US Residency Verified' : `Non-US Restricted (${clientCountryCode})`}</span>
+          </span>
+          <span className="text-xs text-slate-600 dark:text-slate-300 truncate">
+            {clientLocationLabel
+              ? `${clientLocationLabel}${clientIp ? ` · ${clientIp}` : ''}`
+              : clientIp
+              ? `Session IP ${clientIp}`
+              : 'US Residents Only enforcement active'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {regionalSummaries.map((reg) => {
+            const isVerifiedActive = reg.residencyStatus === 'US_RESIDENT_VERIFIED';
+            const isRestricted = reg.residencyStatus === 'NON_US_RESTRICTED';
+            return (
+              <button
+                key={reg.region}
+                type="button"
+                onClick={() => onNavigate('proxy_ip')}
+                title={`Open US Proxy & Residency Map for ${reg.region} (${reg.activeProxies} active / ${reg.totalProxies} total)`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  isVerifiedActive
+                    ? 'residency-pulse-badge bg-emerald-50/90 hover:bg-emerald-100/90 border-emerald-200 text-emerald-800 dark:bg-emerald-950/50 dark:hover:bg-emerald-950/80 dark:border-emerald-800/80 dark:text-emerald-200'
+                    : isRestricted
+                    ? 'bg-rose-50/90 hover:bg-rose-100/90 border-rose-200 text-rose-700 dark:bg-rose-950/40 dark:border-rose-800/70 dark:text-rose-300'
+                    : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-600 dark:bg-slate-800/70 dark:hover:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {isVerifiedActive ? (
+                  <span className="residency-pulse-dot w-1.5 h-1.5 rounded-full bg-emerald-500 text-emerald-500 shrink-0" />
+                ) : (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      isRestricted ? 'bg-rose-500' : 'bg-slate-400'
+                    }`}
+                  />
+                )}
+                <span>{reg.region}</span>
+                <span className="font-bold">
+                  {isVerifiedActive ? 'US Verified' : isRestricted ? 'Restricted' : 'Standby'}
+                </span>
+                <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                  ({reg.activeProxies}/{reg.totalProxies})
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Newly Created Profile Token & Posted WOMEN SEEK MEN Ad ID Summary */}
       {createdSummary && (
         <div className="bg-gradient-to-r from-amber-50 via-white to-indigo-50 dark:from-amber-950/40 dark:via-slate-900 dark:to-indigo-950/40 border border-amber-300 dark:border-amber-800 rounded-2xl p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
@@ -810,6 +1078,39 @@ export function DashboardView({
               </button>
             )}
 
+            {canEdit && onImportDashboardAccounts && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLastImportResult(null);
+                  setImportModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Import Accounts</span>
+              </button>
+            )}
+
+            {canEdit && filteredRows.length > 0 && (
+              <button
+                type="button"
+                disabled={revealingPageAll}
+                onClick={() => void handleToggleRevealPagePasswords()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                title="Show or hide encrypted account, Gmail & US Mail passwords on this page"
+              >
+                {pageHasRevealedSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>
+                  {revealingPageAll
+                    ? 'Decrypting...'
+                    : pageHasRevealedSecrets
+                    ? 'Hide Passwords'
+                    : 'Show Passwords'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleExportCsv}
@@ -900,19 +1201,9 @@ export function DashboardView({
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         {accounts.length === 0
-                          ? 'Add your first account record or import your CSV directory from Mega Accounts.'
+                          ? 'Use Add Account or Import Accounts in the toolbar above to store your first record.'
                           : 'Clear the search box or inspect your full account directory in Mega Accounts.'}
                       </p>
-                      {canEdit && accounts.length === 0 && (
-                        <button
-                          type="button"
-                          onClick={openAddModal}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>Add First Account</span>
-                        </button>
-                      )}
                     </div>
                   </td>
                 </tr>
@@ -939,7 +1230,24 @@ export function DashboardView({
                         </span>
                       </td>
                       <td className="py-3 px-3 font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap">
-                        {row.gmailEmail}
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{row.gmailEmail}</span>
+                          {row.gmailEmail !== '—' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(row.gmailEmail, `ge-${row.account.id}`)}
+                              className="p-0.5 rounded text-slate-400 hover:text-blue-600 cursor-pointer"
+                              title="Copy Gmail address"
+                              aria-label={`Copy ${row.gmailEmail}`}
+                            >
+                              {copiedIdTag === `ge-${row.account.id}` ? (
+                                <Check className="w-3 h-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         {row.gmailCredId ? (
@@ -952,56 +1260,203 @@ export function DashboardView({
                                 type="button"
                                 onClick={() => void handleToggleRevealSecret(gmailSecretKey, row.gmailCredId)}
                                 disabled={revealingKey === gmailSecretKey}
-                                className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-                                title={gmailRevealed ? 'Hide password' : 'Reveal encrypted password'}
-                                aria-label={gmailRevealed ? 'Hide Gmail password' : 'Reveal Gmail password'}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:hover:bg-blue-950/70 dark:text-blue-300 text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+                                title={gmailRevealed ? 'Hide password' : 'Show encrypted password'}
+                                aria-label={gmailRevealed ? 'Hide Gmail password' : 'Show Gmail password'}
                               >
-                                {gmailRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                {gmailRevealed ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                <span>
+                                  {revealingKey === gmailSecretKey ? '...' : gmailRevealed ? 'Hide' : 'Show'}
+                                </span>
+                              </button>
+                            )}
+                            {gmailRevealed && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(gmailRevealed, `gp-${row.account.id}`)}
+                                className="p-1 rounded text-slate-400 hover:text-emerald-600 cursor-pointer"
+                                title="Copy Gmail password"
+                                aria-label="Copy Gmail password"
+                              >
+                                {copiedIdTag === `gp-${row.account.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
                               </button>
                             )}
                           </div>
                         ) : (
-                          <span className="font-mono text-slate-400">••••••••</span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono text-slate-400 text-[11px]">Not set</span>
+                            {canEdit && onQuickSetAccountPassword && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuickSetTarget({
+                                    account: row.account,
+                                    kind: 'GMAIL',
+                                    emailLabel: row.gmailEmail,
+                                  });
+                                  setQuickSetValue('');
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:text-blue-300 text-[10px] font-semibold cursor-pointer"
+                              >
+                                Set
+                              </button>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
-                        <div className="flex items-center gap-2">
-                          <span className="w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0">
-                            M
-                          </span>
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[175px]">
-                              {row.megaLabel}
-                            </p>
-                            <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                              {row.megaSub} · {row.account.primaryCity}, {row.account.primaryState}
-                            </p>
-                            {(() => {
-                              const starterAd = starterAdByAccountId.get(row.account.id);
-                              if (!row.account.profileTokenPrefix && !starterAd) return null;
-                              return (
+                        {(() => {
+                          const megaSecretKey = `mega-${row.account.id}`;
+                          const megaRevealed = revealedSecrets[megaSecretKey];
+                          const starterAd = starterAdByAccountId.get(row.account.id);
+                          const copyableToken =
+                            ephemeralProfileTokens[row.account.id] || row.account.profileTokenPrefix || '';
+                          return (
+                            <div className="flex items-start gap-2">
+                              <span className="w-5 h-5 rounded-full bg-rose-500 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0 mt-0.5">
+                                M
+                              </span>
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[180px]">
+                                  {row.megaLabel}
+                                </p>
+                                <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                  {row.megaSub} · {row.account.primaryCity}, {row.account.primaryState}{' '}
+                                  {row.account.targetZip}
+                                </p>
                                 <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                                  {row.account.profileTokenPrefix && (
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-mono text-[9px]">
-                                      Tok:{row.account.profileTokenPrefix}…
+                                  {row.megaCredId ? (
+                                    <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] text-slate-700 dark:text-slate-200">
+                                      <span>Pwd: {megaRevealed ? megaRevealed : '••••••••'}</span>
+                                      {canEdit && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleToggleRevealSecret(megaSecretKey, row.megaCredId)
+                                          }
+                                          disabled={revealingKey === megaSecretKey}
+                                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-white hover:bg-blue-50 text-blue-700 dark:bg-slate-900 dark:hover:bg-blue-950/70 dark:text-blue-300 font-sans text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+                                          title={megaRevealed ? 'Hide account password' : 'Show account password'}
+                                          aria-label={megaRevealed ? 'Hide account password' : 'Show account password'}
+                                        >
+                                          {megaRevealed ? (
+                                            <EyeOff className="w-3 h-3" />
+                                          ) : (
+                                            <Eye className="w-3 h-3" />
+                                          )}
+                                          <span>
+                                            {revealingKey === megaSecretKey
+                                              ? '...'
+                                              : megaRevealed
+                                              ? 'Hide'
+                                              : 'Show'}
+                                          </span>
+                                        </button>
+                                      )}
+                                      {megaRevealed && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleCopyText(megaRevealed, `mp-${row.account.id}`)
+                                          }
+                                          className="text-slate-400 hover:text-emerald-600 cursor-pointer"
+                                          title="Copy account password"
+                                        >
+                                          {copiedIdTag === `mp-${row.account.id}` ? (
+                                            <Check className="w-3 h-3 text-emerald-600" />
+                                          ) : (
+                                            <Copy className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                      )}
                                     </span>
+                                  ) : (
+                                    canEdit &&
+                                    onQuickSetAccountPassword && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setQuickSetTarget({
+                                            account: row.account,
+                                            kind: 'MEGA',
+                                            emailLabel: `${row.megaLabel} (${row.megaSub})`,
+                                          });
+                                          setQuickSetValue('');
+                                        }}
+                                        className="px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 text-[9px] font-semibold cursor-pointer"
+                                        title="Set encrypted account password"
+                                      >
+                                        + Set Account Pwd
+                                      </button>
+                                    )
+                                  )}
+                                  {row.account.profileTokenPrefix && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleCopyText(copyableToken, `tok-${row.account.id}`)
+                                      }
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-mono text-[9px] hover:bg-amber-100 cursor-pointer"
+                                      title={
+                                        ephemeralProfileTokens[row.account.id]
+                                          ? 'Copy full profile SHA-256 token'
+                                          : 'Copy profile token prefix'
+                                      }
+                                    >
+                                      <span>Tok:{row.account.profileTokenPrefix}…</span>
+                                      {copiedIdTag === `tok-${row.account.id}` ? (
+                                        <Check className="w-2.5 h-2.5 text-emerald-600" />
+                                      ) : (
+                                        <Copy className="w-2.5 h-2.5 opacity-70" />
+                                      )}
+                                    </button>
                                   )}
                                   {starterAd && (
-                                    <span
-                                      className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-mono text-[9px]"
-                                      title={`${starterAd.category}: ${starterAd.id}`}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleCopyText(starterAd.id, `ad-${starterAd.id}`)
+                                      }
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-mono text-[9px] hover:bg-indigo-100 cursor-pointer"
+                                      title={`Copy ${starterAd.category} Ad ID: ${starterAd.id}`}
                                     >
-                                      Ad:{starterAd.id.slice(0, 8)}…
-                                    </span>
+                                      <span>Ad:{starterAd.id.slice(0, 8)}…</span>
+                                      {copiedIdTag === `ad-${starterAd.id}` ? (
+                                        <Check className="w-2.5 h-2.5 text-emerald-600" />
+                                      ) : (
+                                        <Copy className="w-2.5 h-2.5 opacity-70" />
+                                      )}
+                                    </button>
                                   )}
                                 </div>
-                              );
-                            })()}
-                          </div>
-                        </div>
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 px-3 font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                        {row.usMailEmail}
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{row.usMailEmail}</span>
+                          {row.usMailEmail !== '—' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(row.usMailEmail, `ue-${row.account.id}`)}
+                              className="p-0.5 rounded text-slate-400 hover:text-emerald-600 cursor-pointer"
+                              title="Copy US Mail address"
+                              aria-label={`Copy ${row.usMailEmail}`}
+                            >
+                              {copiedIdTag === `ue-${row.account.id}` ? (
+                                <Check className="w-3 h-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         {row.usMailCredId ? (
@@ -1014,16 +1469,55 @@ export function DashboardView({
                                 type="button"
                                 onClick={() => void handleToggleRevealSecret(usMailSecretKey, row.usMailCredId)}
                                 disabled={revealingKey === usMailSecretKey}
-                                className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-                                title={usMailRevealed ? 'Hide password' : 'Reveal encrypted password'}
-                                aria-label={usMailRevealed ? 'Hide US Mail password' : 'Reveal US Mail password'}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:hover:bg-blue-950/70 dark:text-blue-300 text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+                                title={usMailRevealed ? 'Hide password' : 'Show encrypted password'}
+                                aria-label={usMailRevealed ? 'Hide US Mail password' : 'Show US Mail password'}
                               >
-                                {usMailRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                {usMailRevealed ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                <span>
+                                  {revealingKey === usMailSecretKey ? '...' : usMailRevealed ? 'Hide' : 'Show'}
+                                </span>
+                              </button>
+                            )}
+                            {usMailRevealed && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(usMailRevealed, `up-${row.account.id}`)}
+                                className="p-1 rounded text-slate-400 hover:text-emerald-600 cursor-pointer"
+                                title="Copy US Mail password"
+                                aria-label="Copy US Mail password"
+                              >
+                                {copiedIdTag === `up-${row.account.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
                               </button>
                             )}
                           </div>
                         ) : (
-                          <span className="font-mono text-slate-400">••••••••</span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono text-slate-400 text-[11px]">Not set</span>
+                            {canEdit && onQuickSetAccountPassword && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuickSetTarget({
+                                    account: row.account,
+                                    kind: 'US_MAIL',
+                                    emailLabel:
+                                      row.usMailEmail !== '—'
+                                        ? row.usMailEmail
+                                        : `${row.gmailEmail.split('@')[0]}@usmail.com`,
+                                  });
+                                  setQuickSetValue('');
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-emerald-100 text-emerald-700 dark:bg-slate-800 dark:text-emerald-300 text-[10px] font-semibold cursor-pointer"
+                              >
+                                Set
+                              </button>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-200 whitespace-nowrap tabular-nums">
@@ -1033,7 +1527,7 @@ export function DashboardView({
                               <span
                                 className={`w-2 h-2 rounded-full ${
                                   row.ipStatus === 'ACTIVE'
-                                    ? 'bg-emerald-500'
+                                    ? `bg-emerald-500 text-emerald-500 ${isUsResident ? 'residency-pulse-dot' : ''}`
                                     : row.ipStatus === 'REVOKED' || row.ipStatus === 'BLOCKED'
                                     ? 'bg-red-500'
                                     : 'bg-slate-400'
@@ -1346,6 +1840,44 @@ export function DashboardView({
                   </label>
 
                   <label className="space-y-1 block">
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">
+                      Account / MegaPersonals Password (AES-256-GCM Encrypted)
+                    </span>
+                    <div className="relative">
+                      <input
+                        type={showFormPasswords.mega ? 'text' : 'password'}
+                        value={formMegaPassword}
+                        onChange={(e) => setFormMegaPassword(e.target.value)}
+                        placeholder={
+                          editingAccount?.megaCredentialId
+                            ? 'Leave blank to keep existing'
+                            : 'Enter account password (shown via Show)'
+                        }
+                        className="w-full pl-3 pr-16 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowFormPasswords((prev) => ({ ...prev, mega: !prev.mega }))}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 dark:bg-slate-800 dark:hover:bg-blue-950/60 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                      >
+                        {showFormPasswords.mega ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showFormPasswords.mega ? 'Hide' : 'Show'}</span>
+                      </button>
+                    </div>
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">
+                      Business / Account Reference (Optional)
+                    </span>
+                    <input
+                      value={formBiz}
+                      onChange={(e) => setFormBiz(e.target.value)}
+                      placeholder="AUTH-NY-9001"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </label>
+
+                  <label className="space-y-1 block">
                     <span className="font-semibold text-slate-700 dark:text-slate-300">Gmail Email *</span>
                     <input
                       required
@@ -1360,13 +1892,27 @@ export function DashboardView({
                     <span className="font-semibold text-slate-700 dark:text-slate-300">
                       Gmail Password (AES-256-GCM Encrypted)
                     </span>
-                    <input
-                      type="password"
-                      value={formGmailPassword}
-                      onChange={(e) => setFormGmailPassword(e.target.value)}
-                      placeholder={editingAccount?.gmailCredentialId ? 'Leave blank to keep existing' : 'Optional encrypted credential'}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showFormPasswords.gmail ? 'text' : 'password'}
+                        value={formGmailPassword}
+                        onChange={(e) => setFormGmailPassword(e.target.value)}
+                        placeholder={
+                          editingAccount?.gmailCredentialId
+                            ? 'Leave blank to keep existing'
+                            : 'Enter Gmail password (shown via Show)'
+                        }
+                        className="w-full pl-3 pr-16 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowFormPasswords((prev) => ({ ...prev, gmail: !prev.gmail }))}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 dark:bg-slate-800 dark:hover:bg-blue-950/60 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                      >
+                        {showFormPasswords.gmail ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showFormPasswords.gmail ? 'Hide' : 'Show'}</span>
+                      </button>
+                    </div>
                   </label>
 
                   <label className="space-y-1 block">
@@ -1383,22 +1929,49 @@ export function DashboardView({
                     <span className="font-semibold text-slate-700 dark:text-slate-300">
                       US Mail Password (AES-256-GCM Encrypted)
                     </span>
-                    <input
-                      type="password"
-                      value={formUsMailPassword}
-                      onChange={(e) => setFormUsMailPassword(e.target.value)}
-                      placeholder={editingAccount?.usMailCredentialId ? 'Leave blank to keep existing' : 'Optional encrypted credential'}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showFormPasswords.usMail ? 'text' : 'password'}
+                        value={formUsMailPassword}
+                        onChange={(e) => setFormUsMailPassword(e.target.value)}
+                        placeholder={
+                          editingAccount?.usMailCredentialId
+                            ? 'Leave blank to keep existing'
+                            : 'Enter US Mail password (shown via Show)'
+                        }
+                        className="w-full pl-3 pr-16 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowFormPasswords((prev) => ({ ...prev, usMail: !prev.usMail }))}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 dark:bg-slate-800 dark:hover:bg-blue-950/60 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                      >
+                        {showFormPasswords.usMail ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        <span>{showFormPasswords.usMail ? 'Hide' : 'Show'}</span>
+                      </button>
+                    </div>
                   </label>
 
                   <div className="grid grid-cols-3 gap-2 sm:col-span-1">
                     <label className="space-y-1 block col-span-2">
-                      <span className="font-semibold text-slate-700 dark:text-slate-300">Assigned IP (IPv4 / IPv6)</span>
+                      <span className="font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-between gap-1">
+                        <span>Unique Proxy IP *</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormIpAddress(nextUniqueProxyForForm.ipAddress);
+                            setFormProxyRef(nextUniqueProxyForForm.proxyReference);
+                          }}
+                          className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline font-semibold inline-flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Unique</span>
+                        </button>
+                      </span>
                       <input
                         value={formIpAddress}
                         onChange={(e) => setFormIpAddress(e.target.value)}
-                        placeholder="192.168.10.1"
+                        placeholder="198.51.100.41"
                         className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono"
                       />
                     </label>
@@ -1600,6 +2173,105 @@ export function DashboardView({
                     </p>
                   </div>
                   <div>
+                    <span className="text-slate-500 dark:text-slate-400">Account Password</span>
+                    {viewAccount.megaCredentialId ? (
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                          {revealedSecrets[`mega-${viewAccount.id}`] || '••••••••'}
+                        </span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleToggleRevealSecret(
+                                `mega-${viewAccount.id}`,
+                                viewAccount.megaCredentialId || ''
+                              )
+                            }
+                            disabled={revealingKey === `mega-${viewAccount.id}`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:text-blue-300 text-[10px] font-semibold cursor-pointer"
+                            title="Show or hide account password"
+                          >
+                            {revealedSecrets[`mega-${viewAccount.id}`] ? (
+                              <EyeOff className="w-3 h-3" />
+                            ) : (
+                              <Eye className="w-3 h-3" />
+                            )}
+                            <span>{revealedSecrets[`mega-${viewAccount.id}`] ? 'Hide' : 'Show'}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="font-mono text-slate-400">Not set</p>
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400">Gmail Password</span>
+                    {viewAccount.gmailCredentialId ? (
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                          {revealedSecrets[`gmail-${viewAccount.id}`] || '••••••••'}
+                        </span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleToggleRevealSecret(
+                                `gmail-${viewAccount.id}`,
+                                viewAccount.gmailCredentialId || ''
+                              )
+                            }
+                            disabled={revealingKey === `gmail-${viewAccount.id}`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:text-blue-300 text-[10px] font-semibold cursor-pointer"
+                            title="Show or hide Gmail password"
+                          >
+                            {revealedSecrets[`gmail-${viewAccount.id}`] ? (
+                              <EyeOff className="w-3 h-3" />
+                            ) : (
+                              <Eye className="w-3 h-3" />
+                            )}
+                            <span>{revealedSecrets[`gmail-${viewAccount.id}`] ? 'Hide' : 'Show'}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="font-mono text-slate-400">Not set</p>
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400">US Mail Password</span>
+                    {viewAccount.usMailCredentialId ? (
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                          {revealedSecrets[`usmail-${viewAccount.id}`] || '••••••••'}
+                        </span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleToggleRevealSecret(
+                                `usmail-${viewAccount.id}`,
+                                viewAccount.usMailCredentialId || ''
+                              )
+                            }
+                            disabled={revealingKey === `usmail-${viewAccount.id}`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:text-blue-300 text-[10px] font-semibold cursor-pointer"
+                            title="Show or hide US Mail password"
+                          >
+                            {revealedSecrets[`usmail-${viewAccount.id}`] ? (
+                              <EyeOff className="w-3 h-3" />
+                            ) : (
+                              <Eye className="w-3 h-3" />
+                            )}
+                            <span>{revealedSecrets[`usmail-${viewAccount.id}`] ? 'Hide' : 'Show'}</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="font-mono text-slate-400">Not set</p>
+                    )}
+                  </div>
+                  <div>
                     <span className="text-slate-500 dark:text-slate-400">Phone</span>
                     <p className="font-semibold text-slate-900 dark:text-white">{viewAccount.mobileNumber || '—'}</p>
                   </div>
@@ -1714,6 +2386,356 @@ export function DashboardView({
                     className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer"
                   >
                     Open Full Profile in Mega Accounts
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Quick Set Encrypted Password Modal */}
+      <AnimatePresence>
+        {quickSetTarget && onQuickSetAccountPassword && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !savingQuickSet) setQuickSetTarget(null);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.97, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 8 }}
+              className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden"
+            >
+              <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <div>
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                    Set Encrypted{' '}
+                    {quickSetTarget.kind === 'MEGA'
+                      ? 'Account / MegaPersonals'
+                      : quickSetTarget.kind === 'GMAIL'
+                      ? 'Gmail'
+                      : 'US Mail'}{' '}
+                    Password
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    {quickSetTarget.emailLabel}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickSetTarget(null)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setSavingQuickSet(true);
+                  try {
+                    await onQuickSetAccountPassword(
+                      quickSetTarget.account,
+                      quickSetTarget.kind,
+                      quickSetValue
+                    );
+                    onNotify(
+                      'Password Encrypted',
+                      `Saved AES-256-GCM credential for ${quickSetTarget.emailLabel}.`,
+                      'success'
+                    );
+                    setQuickSetTarget(null);
+                    setQuickSetValue('');
+                  } catch (err) {
+                    onNotify(
+                      'Save Failed',
+                      err instanceof Error ? err.message : 'Unable to encrypt password.',
+                      'error'
+                    );
+                  } finally {
+                    setSavingQuickSet(false);
+                  }
+                }}
+                className="p-5 space-y-4 text-xs"
+              >
+                <label className="block space-y-1">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    New Password (Sealed with AES-256-GCM)
+                  </span>
+                  <input
+                    required
+                    minLength={4}
+                    type="password"
+                    autoFocus
+                    value={quickSetValue}
+                    onChange={(e) => setQuickSetValue(e.target.value)}
+                    placeholder="Enter password to encrypt & store"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={savingQuickSet}
+                    onClick={() => setQuickSetTarget(null)}
+                    className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingQuickSet}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-60 cursor-pointer"
+                  >
+                    {savingQuickSet ? 'Encrypting...' : 'Encrypt & Save'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Direct Dashboard Import Accounts Modal */}
+      <AnimatePresence>
+        {importModalOpen && onImportDashboardAccounts && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !importingAccounts) setImportModalOpen(false);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.97, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 8 }}
+              className="w-full max-w-3xl max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl"
+            >
+              <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <FileSpreadsheet className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                  <div>
+                    <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                      Import Accounts to Dashboard
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Upload CSV/TSV/TXT or paste email &amp; password sets. Every account gets a unique Proxy IP, Profile Token, and WOMEN SEEK MEN Ad ID.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={importingAccounts}
+                  onClick={() => setImportModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Upload CSV / TSV / TXT File</span>
+                    <input
+                      type="file"
+                      accept=".csv,.tsv,.txt,text/csv,text/plain"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          setImportRawText(typeof reader.result === 'string' ? reader.result : '');
+                          setLastImportResult(null);
+                        };
+                        reader.readAsText(file);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportRawText(DASHBOARD_SAMPLE_CSV);
+                      setLastImportResult(null);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 font-semibold cursor-pointer"
+                  >
+                    Load Sample Email &amp; Password Set CSV
+                  </button>
+                </div>
+
+                <textarea
+                  rows={5}
+                  value={importRawText}
+                  onChange={(e) => {
+                    setImportRawText(e.target.value);
+                    setLastImportResult(null);
+                  }}
+                  placeholder={
+                    'Paste CSV rows or simple email,password lines, e.g.:\ngmailEmail,gmailPassword,usMailEmail,usMailPassword,advertiserName,assignedIpAddress,proxyReference\nuser1@gmail.com,Secret123!,user1@usmail.com,UsPass456!,Amber Studio,198.51.100.41,5954'
+                  }
+                  className="w-full px-3 py-2.5 font-mono text-[11px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+
+                <div className="flex flex-wrap items-center gap-5">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={importAutoProxy}
+                      onChange={(e) => setImportAutoProxy(e.target.checked)}
+                      className="rounded border-slate-300 text-indigo-600"
+                    />
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      Auto-assign unique Proxy IP &amp; Proxy # per email/account
+                    </span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={importSealPasswords}
+                      onChange={(e) => setImportSealPasswords(e.target.checked)}
+                      className="rounded border-slate-300 text-indigo-600"
+                    />
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      Encrypt Gmail &amp; US Mail password sets (AES-256-GCM)
+                    </span>
+                  </label>
+                </div>
+
+                {parsedImport.errors.length > 0 && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Import Validation Notes</span>
+                    </div>
+                    {parsedImport.errors.slice(0, 4).map((err, i) => (
+                      <p key={i}>{err}</p>
+                    ))}
+                  </div>
+                )}
+
+                {parsedImport.validRows.length > 0 && (
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-between">
+                      <span>Ready to Import: {parsedImport.validRows.length} Account(s)</span>
+                      <span className="text-[11px] font-normal text-slate-500">
+                        Unique proxy per account enforced
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto max-h-48">
+                      <table className="w-full text-left border-collapse text-[11px]">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                            <th className="py-1.5 px-2.5">Gmail Email</th>
+                            <th className="py-1.5 px-2.5">Gmail Pass</th>
+                            <th className="py-1.5 px-2.5">US Mail</th>
+                            <th className="py-1.5 px-2.5">US Mail Pass</th>
+                            <th className="py-1.5 px-2.5">Mega Name</th>
+                            <th className="py-1.5 px-2.5">Proxy / IP</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {parsedImport.validRows.slice(0, 8).map((r, i) => (
+                            <tr key={`${r.gmailEmail}-${i}`}>
+                              <td className="py-1.5 px-2.5 font-medium">{r.gmailEmail}</td>
+                              <td className="py-1.5 px-2.5 font-mono">
+                                {r.gmailPassword ? '•••••••• (AES)' : 'Not set'}
+                              </td>
+                              <td className="py-1.5 px-2.5">{r.usMailEmail}</td>
+                              <td className="py-1.5 px-2.5 font-mono">
+                                {r.usMailPassword ? '•••••••• (AES)' : 'Not set'}
+                              </td>
+                              <td className="py-1.5 px-2.5">{r.advertiserName}</td>
+                              <td className="py-1.5 px-2.5 font-mono text-indigo-600 dark:text-indigo-400">
+                                {r.assignedIpAddress || 'Auto-Unique'}
+                                {r.proxyReference ? ` (#${r.proxyReference})` : ''}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {lastImportResult && (
+                  <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 space-y-1">
+                    <p className="font-semibold">
+                      Imported {lastImportResult.importedCount} account(s) onto Dashboard
+                      {lastImportResult.skipped.length > 0
+                        ? ` (${lastImportResult.skipped.length} skipped)`
+                        : '.'}
+                    </p>
+                    {lastImportResult.skipped.slice(0, 3).map((s, idx) => (
+                      <p key={idx} className="text-[11px]">
+                        Skipped {s.email}: {s.reason}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    disabled={importingAccounts}
+                    onClick={() => setImportModalOpen(false)}
+                    className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importingAccounts || parsedImport.validRows.length === 0}
+                    onClick={async () => {
+                      setImportingAccounts(true);
+                      try {
+                        const res = await onImportDashboardAccounts(parsedImport.validRows, {
+                          autoAssignUniqueProxies: importAutoProxy,
+                          sealProvidedPasswords: importSealPasswords,
+                        });
+                        setLastImportResult(res);
+                        if (res.createdSummaries.length > 0) {
+                          setCreatedSummary(res.createdSummaries[0]);
+                        }
+                        onNotify(
+                          'Accounts Imported',
+                          `Added ${res.importedCount} account(s) with unique proxies to Dashboard.`,
+                          res.importedCount > 0 ? 'success' : 'warning'
+                        );
+                        if (res.importedCount > 0 && res.skipped.length === 0) {
+                          setImportModalOpen(false);
+                          setImportRawText('');
+                        }
+                      } catch (err) {
+                        onNotify(
+                          'Import Failed',
+                          err instanceof Error ? err.message : 'Unable to import accounts.',
+                          'error'
+                        );
+                      } finally {
+                        setImportingAccounts(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {importingAccounts
+                        ? 'Importing & Encrypting...'
+                        : `Import ${parsedImport.validRows.length} Account(s)`}
+                    </span>
                   </button>
                 </div>
               </div>

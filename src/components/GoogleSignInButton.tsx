@@ -1,13 +1,24 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ShieldCheck, Sun, Moon, ArrowRight, Loader2, AlertCircle } from 'lucide-react';
+import { ShieldCheck, Sun, Moon, ArrowRight, Loader2, AlertCircle, Globe, ShieldAlert } from 'lucide-react';
 import { WebsiteTrafficEye } from './WebsiteTrafficEye.tsx';
 import type { SiteMetrics } from '../types/megamanager.ts';
 import loginArchitecturalCanvas from '../assets/images/login_architectural_canvas_1796377328725.jpg';
 
+export interface AuthGeoStatus {
+  loading: boolean;
+  clientIp?: string;
+  countryCode?: string;
+  region?: string;
+  city?: string;
+  isUsResident: boolean;
+  reason?: string;
+}
+
 interface GoogleSignInButtonProps {
   onClick: () => void;
   loading?: boolean;
+  disabled?: boolean;
   label?: string;
   fullWidth?: boolean;
 }
@@ -15,20 +26,22 @@ interface GoogleSignInButtonProps {
 export function GoogleSignInButton({
   onClick,
   loading = false,
+  disabled = false,
   label = 'Continue with Google',
   fullWidth = false,
 }: GoogleSignInButtonProps) {
+  const isDisabled = loading || disabled;
   return (
     <motion.button
       type="button"
       onClick={onClick}
-      disabled={loading}
-      whileHover={loading ? undefined : { y: -1 }}
-      whileTap={loading ? undefined : { scale: 0.985 }}
+      disabled={isDisabled}
+      whileHover={isDisabled ? undefined : { y: -1 }}
+      whileTap={isDisabled ? undefined : { scale: 0.985 }}
       transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
       className={`group inline-flex items-center ${
         fullWidth ? 'w-full justify-between px-5 py-3.5 rounded-xl' : 'justify-center gap-3 px-5 py-2.5 rounded-lg'
-      } border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-medium hover:border-indigo-500/70 dark:hover:border-indigo-400/70 hover:bg-slate-50 dark:hover:bg-slate-800/90 transition-all duration-150 shadow-xs disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-50 dark:focus-visible:ring-offset-slate-950`}
+      } border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-medium hover:border-indigo-500/70 dark:hover:border-indigo-400/70 hover:bg-slate-50 dark:hover:bg-slate-800/90 transition-all duration-150 shadow-xs disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-50 dark:focus-visible:ring-offset-slate-950`}
     >
       <span className="inline-flex items-center gap-3 min-w-0">
         {loading ? (
@@ -72,6 +85,7 @@ interface AuthGateScreenProps {
   onSignIn: () => void;
   loading: boolean;
   error: string | null;
+  geoStatus?: AuthGeoStatus;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   siteMetrics?: SiteMetrics;
@@ -81,11 +95,13 @@ export function AuthGateScreen({
   onSignIn,
   loading,
   error,
+  geoStatus = { loading: false, isUsResident: true },
   theme = 'light',
   onToggleTheme,
   siteMetrics = { totalVisitors: 0, totalViews: 0 },
 }: AuthGateScreenProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  const nonUsBlocked = !geoStatus.loading && !geoStatus.isUsResident;
 
   return (
     <div className="min-h-screen bg-auth-canvas text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-200">
@@ -159,10 +175,48 @@ export function AuthGateScreen({
             </div>
 
             <div className="space-y-4">
+              {nonUsBlocked ? (
+                <div
+                  role="alert"
+                  className="p-4 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-xs text-rose-800 dark:text-rose-200 space-y-2"
+                >
+                  <div className="flex items-center gap-2 font-bold text-rose-700 dark:text-rose-300">
+                    <ShieldAlert className="w-4 h-4 shrink-0" />
+                    <span>US Residents Only — Login Blocked</span>
+                  </div>
+                  <p className="leading-relaxed">
+                    {geoStatus.reason ||
+                      `Detected location (${geoStatus.countryCode || 'Non-US'}, IP ${geoStatus.clientIp || 'unknown'}) is outside the United States.`}
+                  </p>
+                </div>
+              ) : (
+                <div
+                  className={`px-3.5 py-2 rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-200 ${
+                    !geoStatus.loading ? 'residency-pulse-badge' : ''
+                  }`}
+                >
+                  {!geoStatus.loading ? (
+                    <span className="residency-pulse-dot w-2 h-2 rounded-full bg-emerald-500 text-emerald-500 shrink-0" />
+                  ) : (
+                    <Globe className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span>
+                    {geoStatus.loading
+                      ? 'Verifying US network location...'
+                      : `US Residents Only verified${
+                          geoStatus.city || geoStatus.region
+                            ? ` · ${[geoStatus.city, geoStatus.region].filter(Boolean).join(', ')}`
+                            : ''
+                        }${geoStatus.clientIp ? ` (${geoStatus.clientIp})` : ''}`}
+                  </span>
+                </div>
+              )}
+
               <GoogleSignInButton
                 onClick={onSignIn}
                 loading={loading}
-                label="Continue with Google"
+                disabled={nonUsBlocked || geoStatus.loading}
+                label={nonUsBlocked ? 'US IP Required to Sign In' : 'Continue with Google'}
                 fullWidth
               />
 
@@ -186,7 +240,7 @@ export function AuthGateScreen({
             <div className="pt-5 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span>Google account picker</span>
               <span aria-hidden="true">·</span>
-              <span>Private workspace session</span>
+              <span>US Residents Only</span>
             </div>
           </motion.div>
         </section>

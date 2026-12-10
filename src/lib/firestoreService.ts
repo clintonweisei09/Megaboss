@@ -52,6 +52,10 @@ function sanitizeId(raw: string): string {
 }
 
 function getTimestampSeconds(val: unknown): number {
+  if (val === null) {
+    // Pending local serverTimestamp() optimistic write — surface newest record at the top immediately.
+    return Number.MAX_SAFE_INTEGER;
+  }
   if (val && typeof val === 'object' && 'seconds' in val && typeof (val as { seconds: unknown }).seconds === 'number') {
     return (val as { seconds: number }).seconds;
   }
@@ -375,6 +379,7 @@ export async function createAdvertiserAccount(
       }
       accountDoc.profilePhotoUrl = cleanPhoto;
     }
+    if (payload.megaCredentialId) accountDoc.megaCredentialId = payload.megaCredentialId.slice(0, 128);
     if (payload.gmailAccountId) accountDoc.gmailAccountId = payload.gmailAccountId.slice(0, 128);
     if (payload.gmailProvider) accountDoc.gmailProvider = payload.gmailProvider.slice(0, 80);
     if (payload.gmailEmail) accountDoc.gmailEmail = payload.gmailEmail.slice(0, 160);
@@ -508,6 +513,9 @@ export async function updateAdvertiserAccount(
   }
   if (updates.notes !== undefined) allowed.notes = updates.notes.slice(0, 1000);
   if (updates.lastSyncedAt !== undefined) allowed.lastSyncedAt = updates.lastSyncedAt.slice(0, 64);
+  if (updates.megaCredentialId !== undefined) {
+    allowed.megaCredentialId = updates.megaCredentialId ? updates.megaCredentialId.slice(0, 128) : deleteField();
+  }
   if (updates.gmailAccountId !== undefined) {
     allowed.gmailAccountId = updates.gmailAccountId ? updates.gmailAccountId.slice(0, 128) : deleteField();
   }
@@ -935,11 +943,32 @@ export async function createAdLocation(
   payload: Omit<AdvertisementLocation, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
 ): Promise<string> {
   assertAuthorizedAdmin();
+  const cleanAdId = (payload.adId || '').trim().slice(0, 128);
+  const cleanAccountId = (payload.accountId || '').trim().slice(0, 128);
+  if (!cleanAdId || !cleanAccountId) {
+    throw new Error('Target location requires both a valid Advertisement ID and Account ID.');
+  }
+  const cleanStateCode = (payload.stateCode || 'NY').trim().slice(0, 2).toUpperCase().padEnd(2, 'X');
+  const rawStateName = (payload.stateName || cleanStateCode).trim().slice(0, 60);
+  const cleanStateName = rawStateName.length >= 2 ? rawStateName : cleanStateCode;
+  const rawCity = (payload.city || 'New York City').trim().slice(0, 80);
+  const cleanCity = rawCity.length >= 2 ? rawCity : 'US City';
+  const rawZip = (payload.zipCode || '10019').trim().slice(0, 10);
+  const cleanZip = rawZip.length >= 5 ? rawZip : rawZip.padEnd(5, '0');
+  const rawCampaign = (payload.campaignName || `${cleanCity} Campaign`).trim().slice(0, 120);
+  const cleanCampaign = rawCampaign.length >= 2 ? rawCampaign : 'US Campaign';
+
   try {
     const docRef = await addDoc(collection(db, 'advertisement_locations'), {
       ownerId,
       ...payload,
-      stateCode: payload.stateCode.slice(0, 2).toUpperCase(),
+      adId: cleanAdId,
+      accountId: cleanAccountId,
+      campaignName: cleanCampaign,
+      stateCode: cleanStateCode,
+      stateName: cleanStateName,
+      city: cleanCity,
+      zipCode: cleanZip,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -950,7 +979,7 @@ export async function createAdLocation(
       'ASSIGN_LOCATION',
       'advertisement_locations',
       docRef.id,
-      `Assigned campaign "${payload.campaignName}" to ${payload.city}, ${payload.stateCode} (${payload.zipCode}).`
+      `Assigned campaign "${cleanCampaign}" to ${cleanCity}, ${cleanStateCode} (${cleanZip}).`
     );
     return docRef.id;
   } catch (err) {
@@ -1685,11 +1714,13 @@ export async function saveEncryptedCredentialEnvelope(
   payload: Omit<EncryptedCredentialRecord, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
 ): Promise<string> {
   assertAuthorizedAdmin();
+  const trimmedLabel = (payload.accountLabel || '').trim().slice(0, 160);
+  const safeAccountLabel = trimmedLabel.length >= 2 ? trimmedLabel : 'Account Credential';
   try {
     const docRef = await addDoc(collection(db, 'account_credentials'), {
       ownerId,
       credentialType: payload.credentialType,
-      accountLabel: payload.accountLabel.slice(0, 160),
+      accountLabel: safeAccountLabel,
       ciphertext: payload.ciphertext,
       iv: payload.iv,
       authTag: payload.authTag,

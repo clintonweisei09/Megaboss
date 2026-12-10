@@ -17,11 +17,34 @@ import {
   RefreshCw,
   History,
   AlertTriangle,
+  Sparkles,
+  MapPin,
+  Map as MapIcon,
+  Grid3X3,
 } from 'lucide-react';
+import {
+  APIProvider,
+  AdvancedMarker,
+  InfoWindow,
+  Map as GoogleMap,
+  Pin,
+  useAdvancedMarkerRef,
+} from '@vis.gl/react-google-maps';
 import { StatusLabel } from './StatusLabel.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { ADMIN_ONLY_ERROR_MESSAGE } from '../lib/accessControl.ts';
-import { validateClientIpAddress } from '../lib/ipValidation.ts';
+import {
+  allocateUniqueProxyAssignment,
+  findProxyOrIpConflict,
+  validateClientIpAddress,
+} from '../lib/ipValidation.ts';
+import {
+  US_STATE_TILE_GRID,
+  buildProxyMapNodes,
+  summarizeRegionalResidency,
+  type ProxyMapNode,
+  type USCensusRegion,
+} from '../lib/usResidencyMap.ts';
 import type {
   AdvertiserAccount,
   AuthorizedIpRecord,
@@ -45,6 +68,9 @@ interface ProxyIpViewProps {
   serverIpLogs: IpAccessLogRecord[];
   clientIp: string;
   clientIpVersion: 'IPv4' | 'IPv6' | 'UNKNOWN';
+  clientCountryCode?: string;
+  clientLocationLabel?: string;
+  mapsApiKey?: string;
   isCurrentIpAllowlisted: boolean;
   enforcementMode: 'MONITOR' | 'ENFORCE';
   canEdit: boolean;
@@ -56,6 +82,60 @@ interface ProxyIpViewProps {
   onRevokeIp: (item: AuthorizedIpRecord) => Promise<void>;
   onDeleteIp: (item: AuthorizedIpRecord) => Promise<void>;
   onNotify: (title: string, description: string, type: 'success' | 'error' | 'info' | 'warning') => void;
+}
+
+function ProxyGeoMarker({
+  node,
+  selected,
+  onSelect,
+  onClose,
+}: {
+  node: ProxyMapNode;
+  selected: boolean;
+  onSelect: () => void;
+  onClose: () => void;
+}) {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const isActive = node.status === 'ACTIVE' && node.residencyStatus === 'US_RESIDENT_VERIFIED';
+
+  return (
+    <>
+      <AdvancedMarker
+        ref={markerRef}
+        position={{ lat: node.lat, lng: node.lng }}
+        onClick={onSelect}
+        title={`${node.ipAddress} (${node.city}, ${node.stateCode})`}
+      >
+        <Pin
+          background={isActive ? '#10b981' : node.status === 'BLOCKED' ? '#ef4444' : '#f59e0b'}
+          borderColor="#ffffff"
+          glyphColor="#ffffff"
+        />
+      </AdvancedMarker>
+      {selected && marker && (
+        <InfoWindow anchor={marker} onCloseClick={onClose}>
+          <div className="text-xs text-slate-800 space-y-1 min-w-[190px] p-0.5">
+            <p className="font-mono font-bold text-slate-900">
+              {node.ipAddress} {node.proxyReference ? `(#${node.proxyReference})` : ''}
+            </p>
+            <p className="font-semibold text-blue-700">
+              {node.city}, {node.stateCode} · {node.region}
+            </p>
+            {node.associatedAccountLabel && (
+              <p className="text-[11px] text-slate-700">Account: {node.associatedAccountLabel}</p>
+            )}
+            {node.associatedGmailEmail && (
+              <p className="text-[11px] text-slate-600">Gmail: {node.associatedGmailEmail}</p>
+            )}
+            <p className="text-[11px] font-semibold text-emerald-700">
+              {node.residencyStatus === 'US_RESIDENT_VERIFIED' ? 'US Resident Verified' : 'Non-US Blocked'} ·{' '}
+              {node.status}
+            </p>
+          </div>
+        </InfoWindow>
+      )}
+    </>
+  );
 }
 
 function formatDateTime(val: unknown): string {
@@ -96,6 +176,9 @@ export function ProxyIpView({
   serverIpLogs,
   clientIp,
   clientIpVersion,
+  clientCountryCode = 'US',
+  clientLocationLabel,
+  mapsApiKey = '',
   isCurrentIpAllowlisted,
   enforcementMode,
   canEdit,
@@ -110,6 +193,10 @@ export function ProxyIpView({
 }: ProxyIpViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'REVOKED' | 'BLOCKED'>('ALL');
+  const [regionFilter, setRegionFilter] = useState<'ALL' | USCensusRegion>('ALL');
+  const [stateFilter, setStateFilter] = useState<string>('');
+  const [mapMode, setMapMode] = useState<'grid' | 'geo'>(mapsApiKey ? 'geo' : 'grid');
+  const [selectedMapNodeId, setSelectedMapNodeId] = useState<string | null>(null);
   const [historyIpFilter, setHistoryIpFilter] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
   const [togglingMode, setTogglingMode] = useState(false);
@@ -136,6 +223,44 @@ export function ProxyIpView({
   const accountById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const gmailById = useMemo(() => new Map(gmailAccounts.map((g) => [g.id, g])), [gmailAccounts]);
 
+  const proxyMapNodes = useMemo(
+    () =>
+      buildProxyMapNodes(authorizedIps, accounts, {
+        clientCountryCode,
+        clientLocationLabel,
+        clientIp,
+      }),
+    [authorizedIps, accounts, clientCountryCode, clientLocationLabel, clientIp]
+  );
+
+  const proxyNodeById = useMemo(() => new Map(proxyMapNodes.map((n) => [n.id, n])), [proxyMapNodes]);
+
+  const regionalSummaries = useMemo(
+    () => summarizeRegionalResidency(proxyMapNodes, clientCountryCode),
+    [proxyMapNodes, clientCountryCode]
+  );
+
+  const nodesByState = useMemo(() => {
+    const map = new Map<string, ProxyMapNode[]>();
+    for (const node of proxyMapNodes) {
+      const existing = map.get(node.stateCode) || [];
+      existing.push(node);
+      map.set(node.stateCode, existing);
+    }
+    return map;
+  }, [proxyMapNodes]);
+
+  const visibleMapNodes = useMemo(
+    () =>
+      proxyMapNodes.filter((node) => {
+        if (regionFilter !== 'ALL' && node.region !== regionFilter) return false;
+        if (stateFilter && node.stateCode !== stateFilter) return false;
+        if (statusFilter !== 'ALL' && node.status !== statusFilter) return false;
+        return true;
+      }),
+    [proxyMapNodes, regionFilter, stateFilter, statusFilter]
+  );
+
   const activeIps = authorizedIps.filter((ip) => ip.status === 'ACTIVE').length;
   const lockedIps = authorizedIps.filter((ip) => ip.status === 'ACTIVE' && ip.enforceLoginRestriction).length;
   const revokedOrBlockedIps = authorizedIps.filter((ip) => ip.status !== 'ACTIVE').length;
@@ -144,6 +269,9 @@ export function ProxyIpView({
     const q = search.trim().toLowerCase();
     return authorizedIps.filter((entry) => {
       if (statusFilter !== 'ALL' && entry.status !== statusFilter) return false;
+      const node = proxyNodeById.get(entry.id);
+      if (regionFilter !== 'ALL' && node?.region !== regionFilter) return false;
+      if (stateFilter && node?.stateCode !== stateFilter) return false;
       if (!q) return true;
       const acct = entry.associatedAccountId ? accountById.get(entry.associatedAccountId) : null;
       const gmail = entry.associatedGmailId ? gmailById.get(entry.associatedGmailId) : null;
@@ -154,10 +282,12 @@ export function ProxyIpView({
         (entry.associatedAccountLabel || '').toLowerCase().includes(q) ||
         (entry.associatedGmailEmail || gmail?.email || '').toLowerCase().includes(q) ||
         (acct?.advertiserName || '').toLowerCase().includes(q) ||
-        (acct?.accountCode || '').toLowerCase().includes(q)
+        (acct?.accountCode || '').toLowerCase().includes(q) ||
+        (node?.stateCode || '').toLowerCase().includes(q) ||
+        (node?.city || '').toLowerCase().includes(q)
       );
     });
-  }, [authorizedIps, search, statusFilter, accountById, gmailById]);
+  }, [authorizedIps, search, statusFilter, regionFilter, stateFilter, proxyNodeById, accountById, gmailById]);
 
   const combinedHistory = useMemo(() => {
     const merged: IpAccessLogRecord[] = [];
@@ -192,15 +322,31 @@ export function ProxyIpView({
     return validateClientIpAddress(formIp, { allowSuspectOverride: confirmSuspectIp });
   }, [formIp, confirmSuspectIp]);
 
+  const nextUniqueProxy = useMemo(
+    () =>
+      allocateUniqueProxyAssignment({
+        existingIps: [
+          ...authorizedIps.map((ip) => ip.ipAddress),
+          ...accounts.map((a) => a.assignedIpAddress || ''),
+        ],
+        existingProxyRefs: [
+          ...authorizedIps.map((ip) => ip.proxyReference || ''),
+          ...accounts.map((a) => a.proxyReference || ''),
+        ],
+        seedIndex: authorizedIps.length,
+      }),
+    [authorizedIps, accounts]
+  );
+
   const openAdd = () => {
     if (!canEdit) {
       onNotify('Read-Only Subscriber', ADMIN_ONLY_ERROR_MESSAGE, 'warning');
       return;
     }
     setEditing(null);
-    setFormIp('');
-    setFormProxyRef('');
-    setFormLabel('');
+    setFormIp(nextUniqueProxy.ipAddress);
+    setFormProxyRef(nextUniqueProxy.proxyReference);
+    setFormLabel('Dedicated US Account Proxy');
     setFormAccountId('');
     setFormGmailId('');
     setFormConnectionStatus('ONLINE');
@@ -250,6 +396,23 @@ export function ProxyIpView({
     const accountLabel = acct ? `${acct.advertiserName} (${acct.accountCode})` : undefined;
     const gmail = formGmailId ? gmailById.get(formGmailId) : null;
     const cleanProxyRef = formProxyRef.trim().slice(0, 60);
+
+    const conflict = findProxyOrIpConflict({
+      ipAddress: cleanIp,
+      proxyReference: cleanProxyRef,
+      currentAccountId: formAccountId || editing?.associatedAccountId,
+      currentEmail: gmail?.email || editing?.associatedGmailEmail,
+      existingAccounts: accounts,
+      existingIps: authorizedIps.filter((ip) => ip.id !== editing?.id),
+    });
+    if (conflict.conflict && (formAccountId || formGmailId)) {
+      onNotify(
+        'Unique Proxy Per Account Required',
+        conflict.message || 'Assign a distinct IP and Proxy # for this email/account.',
+        'error'
+      );
+      return;
+    }
 
     setSaving(true);
     try {
@@ -335,7 +498,8 @@ export function ProxyIpView({
                 <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                   {clientIp || 'Detecting...'}
                 </span>{' '}
-                ({clientIpVersion}) ·{' '}
+                ({clientIpVersion} · US-Only: {clientCountryCode}
+                {clientLocationLabel ? ` · ${clientLocationLabel}` : ''}) ·{' '}
                 {isCurrentIpAllowlisted ? (
                   <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
                     Allowlisted &amp; Active
@@ -356,7 +520,13 @@ export function ProxyIpView({
                 setRefreshing(true);
                 try {
                   await onRefreshContext();
-                  onNotify('IP Telemetry Refreshed', 'Server IP security context synced.', 'info');
+                  onNotify('IP Telemetry Refreshed', 'Server IP & US geo security context synced.', 'info');
+                } catch (err) {
+                  onNotify(
+                    'Refresh Failed',
+                    err instanceof Error ? err.message : 'Unable to refresh IP telemetry.',
+                    'error'
+                  );
                 } finally {
                   setRefreshing(false);
                 }
@@ -375,6 +545,12 @@ export function ProxyIpView({
                   setRegisteringSelf(true);
                   try {
                     await onRegisterCurrentIp();
+                  } catch (err) {
+                    onNotify(
+                      'Registration Failed',
+                      err instanceof Error ? err.message : 'Unable to register current IP.',
+                      'error'
+                    );
                   } finally {
                     setRegisteringSelf(false);
                   }
@@ -395,6 +571,12 @@ export function ProxyIpView({
                   setTogglingMode(true);
                   try {
                     await onChangeEnforcementMode(next);
+                  } catch (err) {
+                    onNotify(
+                      'Policy Update Failed',
+                      err instanceof Error ? err.message : 'Unable to switch IP enforcement mode.',
+                      'error'
+                    );
                   } finally {
                     setTogglingMode(false);
                   }
@@ -460,6 +642,330 @@ export function ProxyIpView({
             <p className="text-xs font-semibold text-white/95">Revoked / Blocked IPs</p>
           </div>
           <ShieldAlert className="w-8 h-8 text-white/80" />
+        </div>
+      </div>
+
+      {/* Interactive US Proxy Locations & Regional Residency Map */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+              <MapPin className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  US Proxy Locations &amp; Regional Residency Map
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                    clientCountryCode === 'US' || clientCountryCode === 'LOCAL'
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 residency-pulse-badge'
+                      : 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                  }`}
+                >
+                  {(clientCountryCode === 'US' || clientCountryCode === 'LOCAL') && (
+                    <span className="residency-pulse-dot w-1.5 h-1.5 rounded-full bg-emerald-500 text-emerald-500 shrink-0" />
+                  )}
+                  <span>
+                    {clientCountryCode === 'US' || clientCountryCode === 'LOCAL'
+                      ? 'US Residency Enforced · Verified'
+                      : `Non-US Session (${clientCountryCode})`}
+                  </span>
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Click any US Census region card, state tile, or map pin to inspect active proxy locations and filter the allowlist.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(regionFilter !== 'ALL' || stateFilter) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRegionFilter('ALL');
+                  setStateFilter('');
+                  setSelectedMapNodeId(null);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>
+                  Clear Map Filter ({stateFilter || regionFilter})
+                </span>
+              </button>
+            )}
+
+            <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+              <button
+                type="button"
+                onClick={() => setMapMode('grid')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                  mapMode === 'grid'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                <Grid3X3 className="w-3.5 h-3.5" />
+                <span>50-State + DC Grid</span>
+              </button>
+              {mapsApiKey && (
+                <button
+                  type="button"
+                  onClick={() => setMapMode('geo')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                    mapMode === 'geo'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  <MapIcon className="w-3.5 h-3.5" />
+                  <span>Geographic Map</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 4 Regional Residency Status Cards */}
+        <div className="px-5 pt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {regionalSummaries.map((reg) => {
+            const selected = regionFilter === reg.region;
+            const badgeClass =
+              reg.residencyStatus === 'US_RESIDENT_VERIFIED'
+                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                : reg.residencyStatus === 'NON_US_RESTRICTED'
+                ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400';
+
+            return (
+              <button
+                key={reg.region}
+                type="button"
+                onClick={() => {
+                  setStateFilter('');
+                  setRegionFilter((prev) => (prev === reg.region ? 'ALL' : reg.region));
+                }}
+                className={`text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
+                  selected
+                    ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30 ring-2 ring-blue-500/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 hover:border-blue-300 dark:hover:border-blue-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="font-display text-xs font-bold text-slate-900 dark:text-white">
+                    US {reg.region}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold ${badgeClass} ${
+                      reg.residencyStatus === 'US_RESIDENT_VERIFIED' ? 'residency-pulse-badge' : ''
+                    }`}
+                  >
+                    {reg.residencyStatus === 'US_RESIDENT_VERIFIED' && (
+                      <span className="residency-pulse-dot w-1.5 h-1.5 rounded-full bg-emerald-500 text-emerald-500 shrink-0" />
+                    )}
+                    <span>
+                      {reg.residencyStatus === 'US_RESIDENT_VERIFIED'
+                        ? 'US Verified'
+                        : reg.residencyStatus === 'NON_US_RESTRICTED'
+                        ? 'Restricted'
+                        : 'Standby'}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-100 tabular-nums">
+                    {reg.activeProxies} active / {reg.totalProxies} total
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {reg.statesCovered.length > 0 ? reg.statesCovered.join(', ') : 'No proxies'}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Map Canvas + Selected Region/State Proxy Panel */}
+        <div className="p-5 grid grid-cols-1 xl:grid-cols-12 gap-5">
+          <div className="xl:col-span-8">
+            {mapMode === 'geo' && mapsApiKey ? (
+              <div className="h-[380px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800">
+                <APIProvider apiKey={mapsApiKey} language="en" region="US" libraries={['marker']}>
+                  <GoogleMap
+                    defaultCenter={{ lat: 39.5, lng: -98.35 }}
+                    defaultZoom={4}
+                    mapId="DEMO_MAP_ID"
+                    gestureHandling="greedy"
+                    internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+                    className="w-full h-full"
+                  >
+                    {visibleMapNodes.map((node) => (
+                      <ProxyGeoMarker
+                        key={node.id}
+                        node={node}
+                        selected={selectedMapNodeId === node.id}
+                        onSelect={() => setSelectedMapNodeId(node.id)}
+                        onClose={() => setSelectedMapNodeId(null)}
+                      />
+                    ))}
+                  </GoogleMap>
+                </APIProvider>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    Interactive United States Proxy &amp; Residency Map (50 States + DC)
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500 inline-block" />
+                      Active US Proxy
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-2.5 rounded-xs bg-amber-500 inline-block" />
+                      Revoked
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 inline-block" />
+                      Blocked / Non-US
+                    </span>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <div
+                    className="grid gap-1.5 min-w-[540px]"
+                    style={{
+                      gridTemplateColumns: 'repeat(12, minmax(0, 1fr))',
+                      gridTemplateRows: 'repeat(8, minmax(36px, auto))',
+                    }}
+                  >
+                    {US_STATE_TILE_GRID.map((tile) => {
+                      const stateNodes = nodesByState.get(tile.code) || [];
+                      const activeCount = stateNodes.filter(
+                        (n) => n.status === 'ACTIVE' && n.residencyStatus === 'US_RESIDENT_VERIFIED'
+                      ).length;
+                      const blockedCount = stateNodes.filter(
+                        (n) => n.status === 'BLOCKED' || n.residencyStatus === 'NON_US_BLOCKED'
+                      ).length;
+                      const revokedCount = stateNodes.filter((n) => n.status === 'REVOKED').length;
+                      const isStateSelected = stateFilter === tile.code;
+                      const isRegionDimmed = regionFilter !== 'ALL' && tile.region !== regionFilter;
+
+                      let tileColors =
+                        'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-blue-400';
+                      if (blockedCount > 0 && activeCount === 0) {
+                        tileColors = 'bg-rose-500 border-rose-600 text-white hover:bg-rose-600';
+                      } else if (activeCount > 0) {
+                        tileColors = 'bg-emerald-500 border-emerald-600 text-white hover:bg-emerald-600';
+                      } else if (revokedCount > 0) {
+                        tileColors = 'bg-amber-500 border-amber-600 text-white hover:bg-amber-600';
+                      }
+
+                      return (
+                        <button
+                          key={tile.code}
+                          type="button"
+                          onClick={() => {
+                            setRegionFilter('ALL');
+                            setStateFilter((prev) => (prev === tile.code ? '' : tile.code));
+                            setSelectedMapNodeId(stateNodes[0]?.id || null);
+                          }}
+                          style={{ gridRowStart: tile.row + 1, gridColumnStart: tile.col + 1 }}
+                          title={`${tile.name} (${tile.region}) — ${stateNodes.length} proxy record(s)`}
+                          className={`rounded-lg border px-1 py-1 flex flex-col items-center justify-center text-center transition-all cursor-pointer ${tileColors} ${
+                            isStateSelected ? 'ring-2 ring-blue-600 ring-offset-1 scale-105 z-10' : ''
+                          } ${isRegionDimmed ? 'opacity-35' : 'opacity-100'}`}
+                        >
+                          <span className="font-mono text-[11px] font-bold leading-none">{tile.code}</span>
+                          {stateNodes.length > 0 && (
+                            <span className="text-[9px] font-mono opacity-95 leading-none mt-0.5">
+                              {stateNodes.length}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right Panel: Proxy Nodes in Active Region/State */}
+          <div className="xl:col-span-4 flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 overflow-hidden max-h-[380px]">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h4 className="font-display text-xs font-bold text-slate-900 dark:text-white">
+                  {stateFilter
+                    ? `${stateFilter} Proxy Nodes (${visibleMapNodes.length})`
+                    : regionFilter !== 'ALL'
+                    ? `US ${regionFilter} Proxies (${visibleMapNodes.length})`
+                    : `Active US Proxy Nodes (${visibleMapNodes.length})`}
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Unique IP &amp; residency mapping
+                </p>
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-800 p-2 space-y-1.5">
+              {visibleMapNodes.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No proxies assigned to this state or region yet.
+                </div>
+              ) : (
+                visibleMapNodes.map((node) => {
+                  const isFocused = selectedMapNodeId === node.id;
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      onClick={() => setSelectedMapNodeId(node.id)}
+                      className={`w-full text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                        isFocused
+                          ? 'bg-blue-50/90 dark:bg-blue-950/40 border-blue-400 dark:border-blue-700'
+                          : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800 hover:border-blue-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">
+                          {node.ipAddress}
+                        </span>
+                        <StatusLabel status={node.status} />
+                      </div>
+                      <p className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 mt-0.5">
+                        {node.city}, {node.stateCode} · {node.region}
+                        {node.proxyReference ? ` · Proxy #${node.proxyReference}` : ''}
+                      </p>
+                      <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                        <span className="truncate">
+                          {node.associatedAccountLabel || node.associatedGmailEmail || node.proxyLabel}
+                        </span>
+                        <span
+                          className={`shrink-0 inline-flex items-center gap-1 font-semibold ${
+                            node.residencyStatus === 'US_RESIDENT_VERIFIED'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {node.residencyStatus === 'US_RESIDENT_VERIFIED' && (
+                            <span className="residency-pulse-dot w-1.5 h-1.5 rounded-full bg-emerald-500 text-emerald-500 shrink-0" />
+                          )}
+                          <span>
+                            {node.residencyStatus === 'US_RESIDENT_VERIFIED' ? 'US Resident' : 'Non-US Blocked'}
+                          </span>
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -811,7 +1317,23 @@ export function ProxyIpView({
               <form onSubmit={handleSaveIp} className="p-6 space-y-4 text-xs">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <label className="block space-y-1 sm:col-span-2">
-                    <span className="font-semibold text-slate-700 dark:text-slate-300">IPv4 / IPv6 Address *</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-between">
+                      <span>IPv4 / IPv6 Address *</span>
+                      {!editing && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormIp(nextUniqueProxy.ipAddress);
+                            setFormProxyRef(nextUniqueProxy.proxyReference);
+                            setConfirmSuspectIp(false);
+                          }}
+                          className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Generate Unique</span>
+                        </button>
+                      )}
+                    </span>
                     <input
                       required
                       value={formIp}
@@ -819,7 +1341,7 @@ export function ProxyIpView({
                         setFormIp(e.target.value);
                         setConfirmSuspectIp(false);
                       }}
-                      placeholder="192.168.10.1 or 2001:db8::1"
+                      placeholder="198.51.100.41 or 2001:db8::1"
                       className={`w-full px-3 py-2 font-mono rounded-lg border bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 ${
                         liveIpValidation && !liveIpValidation.valid
                           ? 'border-rose-400 dark:border-rose-600'

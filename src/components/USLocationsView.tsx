@@ -307,7 +307,7 @@ export function USLocationsView({
         adId: ad.id,
         accountId: ad.accountId,
         stateCode: selectedStateCode.toUpperCase().slice(0, 2),
-        stateName: (st?.name || selectedStateCode).slice(0, 80),
+        stateName: (st?.name || selectedStateCode).slice(0, 60),
         city: selectedCityName.trim().slice(0, 80),
         zipCode: cleanZip,
         lat,

@@ -14,6 +14,7 @@ import {
 import {
   enforceIpAllowlistMiddleware,
   evaluateIpAccess,
+  evaluateUsResidencyFromIp,
   getIpSecuritySnapshot,
   getTrustedClientIp,
   removeServerIpEntry,
@@ -91,6 +92,51 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+  const configuredOrigins = new Set(
+    [process.env.APP_URL, ...(process.env.ALLOWED_ORIGINS || '').split(',')]
+      .map((item) => (item || '').trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+
+  function isAllowedCorsOrigin(origin: string): boolean {
+    if (configuredOrigins.has(origin)) return true;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol === 'https:') {
+        if (parsed.hostname.endsWith('.github.io')) return true;
+        if (parsed.hostname.endsWith('.run.app')) return true;
+        if (parsed.hostname.endsWith('.web.app') || parsed.hostname.endsWith('.firebaseapp.com')) return true;
+      }
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && isAllowedCorsOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, Accept, x-google-access-token'
+      );
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
 
   // Lightweight pre-auth website traffic buffer (flushed into Firestore site_metrics/global by signed-in clients)
   const seenVisitorIds = new Set<string>();
@@ -255,13 +301,35 @@ async function startServer() {
 
   // --- Server-Side IP Authorization & Encrypted Credential Vault ---
 
+  app.get('/api/ip-auth/geo-check', (req, res) => {
+    const { ipAddress, ipVersion } = getTrustedClientIp(req);
+    const geo = evaluateUsResidencyFromIp(ipAddress, req.headers);
+    res.json({
+      clientIp: ipAddress,
+      ipVersion,
+      isUsResident: geo.isUsResident,
+      countryCode: geo.countryCode,
+      region: geo.region,
+      city: geo.city,
+      source: geo.source,
+      reason: geo.reason,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/ip-auth/context', requireAuth, (req: AuthRequest, res) => {
     const { ipAddress, ipVersion } = getTrustedClientIp(req);
+    const geo = evaluateUsResidencyFromIp(ipAddress, req.headers);
     const snapshot = getIpSecuritySnapshot();
     const matched = snapshot.entries.find((e) => e.ipAddress === ipAddress) || null;
     res.json({
       clientIp: ipAddress,
       ipVersion,
+      countryCode: geo.countryCode,
+      region: geo.region,
+      city: geo.city,
+      isUsResident: geo.isUsResident,
+      geoReason: geo.reason,
       enforcementMode: snapshot.enforcementMode,
       isAllowlisted: Boolean(matched && matched.status === 'ACTIVE'),
       matchedEntry: matched,
@@ -282,14 +350,17 @@ async function startServer() {
       actorEmail,
       kind: 'LOGIN',
       resourcePath: '/login',
+      headers: req.headers,
     });
 
     if (!result.allowed) {
       res.status(403).json({
         allowed: false,
-        code: 'IP_NOT_AUTHORIZED',
+        code: result.code || 'IP_NOT_AUTHORIZED',
         clientIp: ipAddress,
         ipVersion,
+        countryCode: result.countryCode,
+        isUsResident: result.isUsResident,
         enforcementMode: result.enforcementMode,
         reason: result.reason,
         logEntry: result.logEntry,
@@ -301,6 +372,8 @@ async function startServer() {
       allowed: true,
       clientIp: ipAddress,
       ipVersion,
+      countryCode: result.countryCode,
+      isUsResident: result.isUsResident,
       enforcementMode: result.enforcementMode,
       reason: result.reason,
       matchedEntry: result.matchedEntry,
@@ -384,19 +457,37 @@ async function startServer() {
   app.post('/api/ip-auth/settings', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const requestedMode = req.body?.enforcementMode === 'ENFORCE' ? 'ENFORCE' : 'MONITOR';
     const { ipAddress, ipVersion } = getTrustedClientIp(req);
-    const snapshot = getIpSecuritySnapshot();
+    const geo = evaluateUsResidencyFromIp(ipAddress, req.headers);
 
-    if (requestedMode === 'ENFORCE') {
-      const hasActive = snapshot.entries.some((e) => e.status === 'ACTIVE');
-      const currentAllowed = snapshot.entries.some(
-        (e) => e.ipAddress === ipAddress && e.status === 'ACTIVE'
-      );
-      if (!hasActive || !currentAllowed) {
+    if (requestedMode === 'ENFORCE' && !geo.isUsResident) {
+      res.status(403).json({ error: geo.reason });
+      return;
+    }
+
+    let autoRegisteredEntry: ServerIpEntry | null = null;
+    const snapshotBefore = getIpSecuritySnapshot();
+    const currentAllowed = snapshotBefore.entries.some(
+      (e) => e.ipAddress === ipAddress && e.status === 'ACTIVE'
+    );
+
+    if (requestedMode === 'ENFORCE' && !currentAllowed) {
+      if (req.body?.autoRegisterCurrentIp === false) {
         res.status(400).json({
           error: `Register and activate your current IP (${ipAddress}) before enabling Strict IP Enforcement so you do not lock yourself out.`,
         });
         return;
       }
+      autoRegisteredEntry = upsertServerIpEntry(
+        {
+          ipAddress,
+          proxyLabel: 'Current Admin Session IP',
+          connectionStatus: 'ONLINE',
+          status: 'ACTIVE',
+          enforceLoginRestriction: true,
+          confirmSuspectIpOverride: true,
+        },
+        req.user?.email || 'admin'
+      );
     }
 
     const mode = setIpEnforcementMode(
@@ -405,7 +496,11 @@ async function startServer() {
       ipAddress,
       ipVersion
     );
-    res.json({ enforcementMode: mode, snapshot: getIpSecuritySnapshot() });
+    res.json({
+      enforcementMode: mode,
+      autoRegisteredEntry,
+      snapshot: getIpSecuritySnapshot(),
+    });
   });
 
   app.get('/api/ip-auth/logs', requireAuth, (_req: AuthRequest, res) => {

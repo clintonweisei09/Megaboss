@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export interface SealedEnvelope {
   ciphertext: string;
@@ -8,7 +10,34 @@ export interface SealedEnvelope {
   keyVersion: string;
 }
 
-let ephemeralSessionKey: Buffer | null = null;
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const LOCAL_KEY_PATH = path.resolve(DATA_DIR, 'vault-key.hex');
+let cachedLocalKey: Buffer | null = null;
+
+function loadOrCreateLocalVaultKey(): Buffer {
+  if (cachedLocalKey) {
+    return cachedLocalKey;
+  }
+  try {
+    if (fs.existsSync(LOCAL_KEY_PATH)) {
+      const hex = fs.readFileSync(LOCAL_KEY_PATH, 'utf-8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        cachedLocalKey = Buffer.from(hex, 'hex');
+        return cachedLocalKey;
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(LOCAL_KEY_PATH, generated.toString('hex'), { encoding: 'utf-8', mode: 0o600 });
+    cachedLocalKey = generated;
+    return generated;
+  } catch {
+    if (!cachedLocalKey) {
+      cachedLocalKey = crypto.randomBytes(32);
+    }
+    return cachedLocalKey;
+  }
+}
 
 function resolveEncryptionKey(): { key: Buffer; configured: boolean; keyVersion: string } {
   const envSecret = (process.env.APP_ENCRYPTION_KEY || '').trim();
@@ -19,13 +48,10 @@ function resolveEncryptionKey(): { key: Buffer; configured: boolean; keyVersion:
       keyVersion: 'env-v1',
     };
   }
-  if (!ephemeralSessionKey) {
-    ephemeralSessionKey = crypto.randomBytes(32);
-  }
   return {
-    key: ephemeralSessionKey,
+    key: loadOrCreateLocalVaultKey(),
     configured: false,
-    keyVersion: 'ephemeral-session-v1',
+    keyVersion: 'local-vault-v1',
   };
 }
 
@@ -42,7 +68,7 @@ export function getCredentialVaultStatus(): {
     algorithm: 'aes-256-gcm',
     warning: configured
       ? null
-      : 'APP_ENCRYPTION_KEY is not configured in Secrets. Credentials sealed in this session use a temporary server memory key until APP_ENCRYPTION_KEY is added.',
+      : 'APP_ENCRYPTION_KEY is not configured in Secrets. Credentials are encrypted using a persistent server-local AES-256 key until APP_ENCRYPTION_KEY is added.',
   };
 }
 

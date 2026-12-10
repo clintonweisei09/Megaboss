@@ -50,6 +50,7 @@ export interface AdvertiserAccount {
   profilePhotoUrl?: string;
   notes?: string;
   lastSyncedAt?: string;
+  megaCredentialId?: string;
   gmailAccountId?: string;
   gmailProvider?: string;
   gmailEmail?: string;

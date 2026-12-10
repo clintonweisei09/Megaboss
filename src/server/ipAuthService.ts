@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import type { IncomingHttpHeaders } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
+import geoip from 'geoip-lite';
+import { isPrivateOrLinkLocalIp } from '../lib/ipValidation.ts';
 import type { AuthRequest } from './authMiddleware.ts';
 
 export type IpEnforcementMode = 'MONITOR' | 'ENFORCE';
@@ -54,10 +57,28 @@ const STORE_PATH = path.resolve(DATA_DIR, 'ip-security.json');
 const MAX_LOGS = 400;
 
 export function normalizeIpAddress(raw: string): string {
-  const trimmed = raw.trim();
+  let trimmed = raw.trim().replace(/^["']+|["']+$/g, '');
   if (!trimmed) return '';
+
+  // Unwrap bracketed IPv6 with optional :port, e.g. "[2001:db8::1]:443" -> "2001:db8::1"
+  const bracketedIpv6 = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(trimmed);
+  if (bracketedIpv6) {
+    trimmed = bracketedIpv6[1].trim();
+  }
+
+  // Strip ":port" from IPv4:port (avoid touching raw multi-colon IPv6 strings)
+  const ipv4PortMatch = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(trimmed);
+  if (ipv4PortMatch) {
+    trimmed = ipv4PortMatch[1];
+  }
+
+  // Handle IPv4-mapped IPv6 addresses (with optional :port already or trailing)
   if (trimmed.toLowerCase().startsWith('::ffff:')) {
-    const mapped = trimmed.slice(7);
+    let mapped = trimmed.slice(7);
+    const mappedPortMatch = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(mapped);
+    if (mappedPortMatch) {
+      mapped = mappedPortMatch[1];
+    }
     if (net.isIPv4(mapped)) {
       return mapped;
     }
@@ -139,21 +160,165 @@ export function validateIpAddress(
   };
 }
 
+function readSingleHeader(headers: IncomingHttpHeaders | undefined, name: string): string {
+  if (!headers) return '';
+  const val = headers[name.toLowerCase()];
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val) && val.length > 0) return String(val[0] || '').trim();
+  return '';
+}
+
+function isLinkLocalContainerIp(ip: string): boolean {
+  const norm = normalizeIpAddress(ip);
+  return norm.startsWith('169.254.') || norm.startsWith('fe80:');
+}
+
 export function getTrustedClientIp(req: Request): {
   ipAddress: string;
   ipVersion: 'IPv4' | 'IPv6' | 'UNKNOWN';
+  isContainerProxyFallback?: boolean;
 } {
-  // Rely exclusively on Express req.ip (configured with trusted proxy count) + socket.remoteAddress,
-  // never user-submitted headers or JSON body claims.
-  const candidates = [req.ip, req.socket?.remoteAddress];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const check = validateIpAddress(candidate);
-    if (check.valid) {
-      return { ipAddress: check.normalized, ipVersion: check.version };
+  // Build ordered candidate list: forwarded public client hops first (skipping GCP/Cloud Run
+  // 169.254.x.x link-local proxy hops), then Express req.ip, then direct socket address.
+  const forwardedRaw = readSingleHeader(req.headers, 'x-forwarded-for');
+  const forwardedHops = forwardedRaw
+    ? forwardedRaw
+        .split(',')
+        .map((h) => h.trim())
+        .filter(Boolean)
+    : [];
+
+  const cfConnecting = readSingleHeader(req.headers, 'cf-connecting-ip');
+  const realIp = readSingleHeader(req.headers, 'x-real-ip');
+
+  const prioritizedCandidates = [
+    cfConnecting,
+    ...forwardedHops,
+    realIp,
+    req.ip || '',
+    req.socket?.remoteAddress || '',
+  ].filter(Boolean);
+
+  // Pass 1: Prefer a valid non-private, non-link-local public IP
+  for (const candidate of prioritizedCandidates) {
+    const check = validateIpAddress(candidate, { allowSuspectRange: true });
+    if (check.valid && !isPrivateOrLinkLocalIp(check.normalized)) {
+      return { ipAddress: check.normalized, ipVersion: check.version, isContainerProxyFallback: false };
     }
   }
-  return { ipAddress: '127.0.0.1', ipVersion: 'IPv4' };
+
+  // Pass 2: Any valid non-link-local IP (e.g., localhost 127.0.0.1 or private LAN)
+  for (const candidate of prioritizedCandidates) {
+    const check = validateIpAddress(candidate, { allowSuspectRange: true });
+    if (check.valid && !isLinkLocalContainerIp(check.normalized)) {
+      return { ipAddress: check.normalized, ipVersion: check.version, isContainerProxyFallback: false };
+    }
+  }
+
+  // Pass 3: Fall back cleanly if container proxy is the only visible hop
+  for (const candidate of prioritizedCandidates) {
+    const check = validateIpAddress(candidate, { allowSuspectRange: true });
+    if (check.valid) {
+      return {
+        ipAddress: check.normalized,
+        ipVersion: check.version,
+        isContainerProxyFallback: isLinkLocalContainerIp(check.normalized),
+      };
+    }
+  }
+
+  return { ipAddress: '127.0.0.1', ipVersion: 'IPv4', isContainerProxyFallback: false };
+}
+
+export interface UsResidencyCheckResult {
+  isUsResident: boolean;
+  countryCode: string;
+  region: string;
+  city: string;
+  source: 'EDGE_HEADER' | 'GEOIP_DB' | 'LOCAL_DEV' | 'UNKNOWN_PUBLIC';
+  reason: string;
+}
+
+export function evaluateUsResidencyFromIp(
+  ipAddress: string,
+  headers?: IncomingHttpHeaders
+): UsResidencyCheckResult {
+  const normalized = normalizeIpAddress(ipAddress);
+
+  // Check trusted cloud/edge geo headers when present (e.g. Cloudflare / App Engine / Cloud Run)
+  const headerCandidates = [
+    readSingleHeader(headers, 'cf-ipcountry'),
+    readSingleHeader(headers, 'x-appengine-country'),
+    readSingleHeader(headers, 'x-vercel-ip-country'),
+    readSingleHeader(headers, 'x-geo-country'),
+  ];
+  for (const rawHeader of headerCandidates) {
+    const code = rawHeader.toUpperCase();
+    if (/^[A-Z]{2}$/.test(code) && code !== 'XX' && code !== 'ZZ' && code !== 'T1') {
+      if (code !== 'US') {
+        return {
+          isUsResident: false,
+          countryCode: code,
+          region: '',
+          city: '',
+          source: 'EDGE_HEADER',
+          reason: `US Residents Only: Access denied because your network location (${code}, IP ${normalized}) is outside the United States.`,
+        };
+      }
+      return {
+        isUsResident: true,
+        countryCode: 'US',
+        region: '',
+        city: '',
+        source: 'EDGE_HEADER',
+        reason: `Verified United States connection (${normalized}).`,
+      };
+    }
+  }
+
+  // Check GeoLite IP database for public IP addresses
+  if (normalized && !isPrivateOrLinkLocalIp(normalized)) {
+    const geo = geoip.lookup(normalized);
+    if (geo && geo.country) {
+      if (geo.country !== 'US') {
+        return {
+          isUsResident: false,
+          countryCode: geo.country,
+          region: geo.region || '',
+          city: geo.city || '',
+          source: 'GEOIP_DB',
+          reason: `US Residents Only: Login blocked because IP ${normalized} resolves to ${geo.country}${geo.city ? ` (${geo.city})` : ''}, outside the United States.`,
+        };
+      }
+      return {
+        isUsResident: true,
+        countryCode: 'US',
+        region: geo.region || '',
+        city: geo.city || '',
+        source: 'GEOIP_DB',
+        reason: `Verified United States IP (${normalized}${geo.city ? ` · ${geo.city}, ${geo.region}` : ''}).`,
+      };
+    }
+
+    return {
+      isUsResident: false,
+      countryCode: 'UNKNOWN',
+      region: '',
+      city: '',
+      source: 'UNKNOWN_PUBLIC',
+      reason: `US Residents Only: Unable to verify a United States location for IP ${normalized}. Non-US or unverified external IPs cannot sign in.`,
+    };
+  }
+
+  // Local loopback / RFC1918 / Cloud Run internal container hop without external non-US header
+  return {
+    isUsResident: true,
+    countryCode: 'US',
+    region: '',
+    city: 'Local Preview',
+    source: 'LOCAL_DEV',
+    reason: `Local / internal preview network (${normalized || '127.0.0.1'}) permitted in US development workspace.`,
+  };
 }
 
 function loadState(): IpSecurityState {
@@ -295,9 +460,44 @@ export function upsertServerIpEntry(
   }
 
   const now = new Date().toISOString();
+  const cleanRef = input.proxyReference ? input.proxyReference.trim().slice(0, 60) : undefined;
+  const cleanAcctId = input.associatedAccountId?.trim() || undefined;
+  const cleanGmailEmail = input.associatedGmailEmail?.trim().toLowerCase() || undefined;
+
   const existingIdx = cachedState.entries.findIndex(
     (e) => (input.id && e.id === input.id) || e.ipAddress === check.normalized
   );
+
+  // Enforce per-account / per-email proxy uniqueness: two different accounts/emails cannot share a proxy IP or proxy reference
+  if (cleanRef) {
+    const refCollision = cachedState.entries.find((e, idx) => {
+      if (idx === existingIdx) return false;
+      if (!e.proxyReference || e.proxyReference.trim().toLowerCase() !== cleanRef.toLowerCase()) return false;
+      return true;
+    });
+    if (refCollision) {
+      throw new Error(
+        `Proxy #${cleanRef} is already assigned to IP ${refCollision.ipAddress} (${
+          refCollision.associatedGmailEmail || refCollision.associatedAccountLabel || refCollision.proxyLabel
+        }). Use a unique Proxy Number per email/account.`
+      );
+    }
+  }
+
+  if (existingIdx >= 0 && (cleanAcctId || cleanGmailEmail)) {
+    const prev = cachedState.entries[existingIdx];
+    const prevAcct = (prev.associatedAccountId || '').trim();
+    const prevEmail = (prev.associatedGmailEmail || '').trim().toLowerCase();
+    const acctMismatch = Boolean(cleanAcctId && prevAcct && prevAcct !== cleanAcctId);
+    const emailMismatch = Boolean(cleanGmailEmail && prevEmail && prevEmail !== cleanGmailEmail);
+    if (acctMismatch || emailMismatch) {
+      throw new Error(
+        `Proxy IP ${check.normalized} is already assigned to ${
+          prev.associatedGmailEmail || prev.associatedAccountLabel || prevAcct
+        }. Each email and account must use a unique proxy.`
+      );
+    }
+  }
 
   if (existingIdx >= 0) {
     const prev = cachedState.entries[existingIdx];
@@ -418,8 +618,12 @@ export function evaluateIpAccess(params: {
   actorEmail: string;
   kind: 'LOGIN' | 'RESOURCE';
   resourcePath?: string;
+  headers?: IncomingHttpHeaders;
 }): {
   allowed: boolean;
+  code?: 'US_RESIDENTS_ONLY' | 'IP_NOT_AUTHORIZED';
+  isUsResident: boolean;
+  countryCode: string;
   enforcementMode: IpEnforcementMode;
   reason: string;
   matchedEntry: ServerIpEntry | null;
@@ -427,6 +631,28 @@ export function evaluateIpAccess(params: {
 } {
   const normalized = normalizeIpAddress(params.ipAddress);
   const now = new Date().toISOString();
+  const geo = evaluateUsResidencyFromIp(normalized, params.headers);
+
+  if (!geo.isUsResident) {
+    const logEntry = appendLog({
+      ipAddress: normalized || 'unknown',
+      ipVersion: params.ipVersion,
+      actorEmail: params.actorEmail,
+      outcome: params.kind === 'LOGIN' ? 'LOGIN_REJECTED' : 'RESOURCE_BLOCKED',
+      reason: geo.reason,
+    });
+    return {
+      allowed: false,
+      code: 'US_RESIDENTS_ONLY',
+      isUsResident: false,
+      countryCode: geo.countryCode,
+      enforcementMode: cachedState.enforcementMode,
+      reason: geo.reason,
+      matchedEntry: null,
+      logEntry,
+    };
+  }
+
   const matched = cachedState.entries.find((e) => e.ipAddress === normalized) || null;
   const hasEnforcedEntries = cachedState.entries.some((e) => e.enforceLoginRestriction && e.status === 'ACTIVE');
 
@@ -444,6 +670,9 @@ export function evaluateIpAccess(params: {
     });
     return {
       allowed: false,
+      code: 'IP_NOT_AUTHORIZED',
+      isUsResident: true,
+      countryCode: geo.countryCode,
       enforcementMode: cachedState.enforcementMode,
       reason,
       matchedEntry: matched,
@@ -465,6 +694,9 @@ export function evaluateIpAccess(params: {
       });
       return {
         allowed: false,
+        code: 'IP_NOT_AUTHORIZED',
+        isUsResident: true,
+        countryCode: geo.countryCode,
         enforcementMode: cachedState.enforcementMode,
         reason,
         matchedEntry: matched,
@@ -480,8 +712,8 @@ export function evaluateIpAccess(params: {
   }
 
   const reason = matched
-    ? `Authorized via allowlist entry ${matched.ipAddress} (${matched.proxyLabel}).`
-    : `Permitted in Monitor mode (${normalized}).`;
+    ? `Authorized via allowlist entry ${matched.ipAddress} (${matched.proxyLabel}) · ${geo.countryCode}.`
+    : `Permitted in Monitor mode (${normalized} · ${geo.countryCode}).`;
 
   const logEntry =
     params.kind === 'LOGIN'
@@ -497,6 +729,8 @@ export function evaluateIpAccess(params: {
 
   return {
     allowed: true,
+    isUsResident: true,
+    countryCode: geo.countryCode,
     enforcementMode: cachedState.enforcementMode,
     reason,
     matchedEntry: matched,
@@ -513,14 +747,17 @@ export function enforceIpAllowlistMiddleware(req: AuthRequest, res: Response, ne
     actorEmail,
     kind: 'RESOURCE',
     resourcePath: req.path,
+    headers: req.headers,
   });
 
   if (!result.allowed) {
     res.status(403).json({
       error: result.reason,
-      code: 'IP_NOT_AUTHORIZED',
+      code: result.code || 'IP_NOT_AUTHORIZED',
       clientIp: ipAddress,
       ipVersion,
+      countryCode: result.countryCode,
+      isUsResident: result.isUsResident,
       enforcementMode: result.enforcementMode,
     });
     return;
@@ -528,3 +765,4 @@ export function enforceIpAllowlistMiddleware(req: AuthRequest, res: Response, ne
 
   next();
 }
+
